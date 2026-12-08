@@ -630,10 +630,52 @@ export function verifySigned(prepared, signed) {
   return transaction;
 }
 
+export const TX_RESULT_CODES = {
+  0: 'txSuccess',
+  '-1': 'txFailed',
+  '-2': 'txTooEarly',
+  '-3': 'txTooLate',
+  '-4': 'txMissingOperation',
+  '-5': 'txBadSeq',
+  '-6': 'txBadAuth',
+  '-7': 'txInsufficientBalance',
+  '-8': 'txNoAccount',
+  '-9': 'txInsufficientFee',
+  '-10': 'txBadAuthExtra',
+  '-11': 'txInternalError',
+  '-12': 'txNotSupported',
+  '-13': 'txFeeBumpInnerSuccess',
+  '-14': 'txBadSponsorship',
+  '-15': 'txBadMinSeqAgeOrGap',
+  '-16': 'txMalformed',
+  '-17': 'txSorobanInvalid',
+};
+
+/**
+ * The result code behind a rejected Soroban RPC submission, from the
+ * base64 TransactionResult the RPC returns. The demo used to throw the
+ * code away and show only a generic message, which made repeated
+ * rejections (like the bridge-route ones) impossible to diagnose.
+ */
+export function decodeSubmissionError(response) {
+  try {
+    if (!response?.errorResult) return 'no error result';
+    const decoded = xdr.TransactionResult.fromXDR(response.errorResult, 'base64');
+    const code = decoded.result.toXdrObject().code;
+    return TX_RESULT_CODES[String(code)] ?? `txCode(${code})`;
+  } catch {
+    return 'unreadable error result';
+  }
+}
+
 export async function submitSigned(transaction) {
   const response = await server.sendTransaction(transaction);
   if (response.hash !== transactionHex(transaction)) throw new Error('RPC returned an unexpected transaction hash.');
-  if (response.status === 'ERROR') throw new Error('Ledger submission was rejected. Check the transaction status before retrying.');
+  if (response.status === 'ERROR') {
+    const code = decodeSubmissionError(response);
+    console.error('sendTransaction ERROR', code, response);
+    throw new Error(`Ledger submission was rejected (${code}). Check the transaction status before retrying.`);
+  }
   if (!['PENDING', 'DUPLICATE', 'TRY_AGAIN_LATER'].includes(response.status)) throw new Error('Unrecognized RPC submission status.');
   return response;
 }
