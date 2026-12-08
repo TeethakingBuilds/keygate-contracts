@@ -651,14 +651,61 @@
         <article class="helper-card">
           <h3>Self-service recovery</h3>
           <p>If forwarding stalls, retrieve the real message and attestation, confirm the destination domain and recipient, and submit them to Circle’s official destination MessageTransmitter.</p>
-          <p>Keygate has no deployed destination claim adapter yet. This page will not claim, fabricate a proof, or label an unverified mint as complete.</p>
+          <p>Claim from this page once Circle attests: connect the destination EVM wallet that the burn named as destination caller, and the claim mints native USDC to the burn’s mint recipient. This page never fabricates a proof or labels an unverified mint as complete.</p>
           <div class="quote-box">
             <div class="quote-row"><span>Stellar source</span><b>Domain 27 · Standard only</b></div>
-            <div class="quote-row"><span>Destination claim</span><b>Adapter not enabled</b></div>
+            <div class="quote-row"><span>Destination claim</span><b>Adapter enabled · EVM wallet</b></div>
             <div class="quote-row"><span>Proof source</span><b>Circle Iris Sandbox</b></div>
           </div>
+          <button class="button" id="claim-destination" type="button" disabled>Submit claim on destination</button>
+          <p id="claim-status" role="status">No attested message selected. Query Circle first.</p>
+          <p id="claim-balance" role="status"></p>
+          <a id="claim-explorer" href="#" hidden>View claim on explorer</a>
         </article>
       </div>
+    </div>
+  </section>
+
+  <section class="section" id="bridge-setup" aria-labelledby="bridge-setup-title">
+    <div class="shell">
+      <div class="section-head">
+        <p class="kicker">Bridge setup · one reviewed transaction at a time</p>
+        <h2 id="bridge-setup-title">Enable this route.</h2>
+        <p>A guarded CCTP burn needs three things from the connected wallet before it can sign: a spending policy, an enabled route to the destination domain, and a USDC allowance for Circle’s messenger. Each step below simulates first and asks the wallet to sign only the exact reviewed transaction. Nothing here moves USDC except the allowance itself.</p>
+      </div>
+      <div class="helper-grid">
+        <article class="helper-card">
+          <h3>1 · Set spending policy</h3>
+          <p>Daily and monthly USDC limits and the amount above which co-signers must approve. The demo defaults match the deployer policy.</p>
+          <label for="setup-daily-limit">Daily limit (USDC)</label>
+          <input id="setup-daily-limit" type="text" inputmode="decimal" autocomplete="off" value="10">
+          <label for="setup-monthly-limit">Monthly limit (USDC)</label>
+          <input id="setup-monthly-limit" type="text" inputmode="decimal" autocomplete="off" value="100">
+          <label for="setup-approval-above">Approval above (USDC)</label>
+          <input id="setup-approval-above" type="text" inputmode="decimal" autocomplete="off" value="10">
+          <button class="button" id="setup-policy" type="button">Simulate &amp; review policy</button>
+        </article>
+        <article class="helper-card">
+          <h3>2 · Enable bridge route</h3>
+          <p>Allow this account to burn to one CCTP destination domain. A policy with an approval threshold above zero cannot enable a route from this wallet flow — it needs its co-signers.</p>
+          <label for="setup-domain">Destination domain</label>
+          <select id="setup-domain" class="transfer-select">
+            <option value="0">Ethereum · domain 0</option>
+            <option value="5">Solana · domain 5</option>
+            <option value="6" selected>Base · domain 6</option>
+          </select>
+          <label class="review-checkbox"><input id="setup-route-enabled" type="checkbox" checked><span>Route enabled</span></label>
+          <button class="button" id="setup-route" type="button">Simulate &amp; review route</button>
+        </article>
+        <article class="helper-card">
+          <h3>3 · Approve messenger</h3>
+          <p>Let Circle’s TokenMessengerMinter spend this account’s USDC for burns. The approval lasts about six days and covers only the messenger — it moves no USDC by itself.</p>
+          <label for="setup-approve-amount">Approve amount (USDC)</label>
+          <input id="setup-approve-amount" type="text" inputmode="decimal" autocomplete="off" value="5">
+          <button class="button" id="setup-approve" type="button">Simulate &amp; review approval</button>
+        </article>
+      </div>
+      <p id="setup-status" role="status">Connect a Testnet wallet above, then run the three steps in order. Each step is its own signed transaction.</p>
     </div>
   </section>
 
@@ -814,6 +861,7 @@
         <div class="ready-row"><span><b>Capability contract suite</b><small>Registry, policy, breaker, multisig on the public main branch</small></span><span class="badge green">CI tested</span></div>
         <div class="ready-row"><span><b>USDC payment policy</b><small>Exact SAC/CCTP binding, limits, approvals, replay protection</small></span><span class="badge amber">verification active</span></div>
         <div class="ready-row"><span><b>Testnet payment interface</b><small>Wallet connect, direct SAC simulation/signing, ledger lookups, Circle attestation recovery</small></span><span class="badge amber">wallet verification required</span></div>
+        <div class="ready-row"><span><b>Guarded CCTP bridge</b><small>Route setup, live Circle quotes, Freighter-signed burns, EVM claims on Base Sepolia</small></span><span class="badge green">live on Testnet</span></div>
         <div class="ready-row"><span><b>Mainnet deployment</b><small>Requires integration tests, security review, deployment checks, and operator approval</small></span><span class="badge">not deployed</span></div>
       </div>
     </div>
@@ -822,11 +870,11 @@
   <section class="section" id="faq" aria-labelledby="faq-title">
     <div class="shell">
       <div class="section-head"><p class="kicker">Before you sign</p><h2 id="faq-title">Clear answers. No shortcuts.</h2></div>
-      <details class="faq-item"><summary>Can I connect my wallet and send today?</summary><p>Wallet connection (Varial, xBull, Albedo, Rabet, Lobstr, Hana, HOT Wallet, Klever) and direct native-USDC SAC transactions are implemented for Stellar Testnet. Choose the direct SAC path explicitly; it does not enforce Keygate limits or allowlists. Policy-routed payments run against the verified v0.1.0 Keygate deployment on Testnet — choose the Keygate policy path and the contract enforces your limits and allowlist in the same call as the transfer. Cross-chain burns remain disabled until their deployment is verified.</p></details>
+      <details class="faq-item"><summary>Can I connect my wallet and send today?</summary><p>Wallet connection (Varial, xBull, Albedo, Rabet, Lobstr, Hana, HOT Wallet, Klever) and direct native-USDC SAC transactions are implemented for Stellar Testnet. Choose the direct SAC path explicitly; it does not enforce Keygate limits or allowlists. Policy-routed payments run against the verified v0.1.0 Keygate deployment on Testnet — choose the Keygate policy path and the contract enforces your limits and allowlist in the same call as the transfer. Cross-chain burns run against the same verified deployment: enable the route, approve the messenger, then burn — each as its own reviewed transaction.</p></details>
       <details class="faq-item"><summary>Does Keygate hold my funds or wallet key?</summary><p>No. Your wallet signs the reviewed transaction in the wallet. A direct payment invokes the official USDC SAC from payer to recipient. This page never asks for a secret key, seed phrase, or backend signing permission.</p></details>
       <details class="faq-item"><summary>What is the fee?</summary><p>A direct payment shows the exact simulated network fee in XLM before signing. CCTP route fees are fetched from Circle’s Sandbox fee endpoint and are labeled as quotes, not final signed maximum fees. No fee is invented when a provider is unavailable.</p></details>
       <details class="faq-item"><summary>Is the destination USDC wrapped?</summary><p>No. Circle CCTP burns native USDC and mints native USDC on a supported destination. Keygate does not issue a bridge token. Ethereum, Solana, and Base are the current policy contract destinations; Xebra’s other routes are not enabled in Keygate.</p></details>
-      <details class="faq-item"><summary>What if a transaction appears stuck?</summary><p>Keep the transaction hash and query the ledger; do not resend blindly. A timeout is unknown, not failure. For a CCTP burn, query Circle for the real attestation and verify the destination transaction independently. Proof download is available here; destination claim submission is not yet enabled.</p></details>
+      <details class="faq-item"><summary>What if a transaction appears stuck?</summary><p>Keep the transaction hash and query the ledger; do not resend blindly. A timeout is unknown, not failure. For a CCTP burn, query Circle for the real attestation and verify the destination transaction independently. Proof download is available here; once Circle attests, the destination claim can be submitted from the Recovery page.</p></details>
     </div>
   </section>
 
@@ -865,9 +913,9 @@
 
 <dialog class="review-dialog" id="review-dialog" aria-labelledby="review-title">
   <h2 id="review-title">Review Testnet payment</h2>
-  <p class="review-warning">Direct SAC transfer: Keygate policy limits, allowlists, and quorum are NOT enforced. Testnet only. Never send real funds during development.</p>
+  <p class="review-warning" id="review-warning">Direct SAC transfer: Keygate policy limits, allowlists, and quorum are NOT enforced. Testnet only. Never send real funds during development.</p>
   <dl id="review-details"></dl>
-  <label class="review-checkbox"><input id="review-accept" type="checkbox">I checked the recipient, amount, asset, network fee, and unguarded payment path.</label>
+  <label class="review-checkbox" id="review-accept-label"><input id="review-accept" type="checkbox"><span id="review-accept-text">I checked the recipient, amount, asset, network fee, and unguarded payment path.</span></label>
   <p id="review-status" role="status"></p>
   <div class="review-buttons">
     <button class="button" id="review-cancel" type="button">Cancel</button>

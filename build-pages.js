@@ -49,11 +49,11 @@ const send = `${pageHeading('01 / SEND WORKSPACE', 'Value moves.<br><span>Keys d
       <li data-step="review"><span>03</span><div><b>Review & sign</b><small>Exact XDR, explicit approval</small></div></li>
       <li data-step="confirm"><span>04</span><div><b>Verify on the ledger</b><small>Submitted is not settled</small></div></li>
     </ol>
-    <div class="boundary-card"><span class="live-dot"></span><h3>A deliberate boundary.</h3><p>Direct SAC is a separate Testnet path outside Keygate policy. Policy signing runs on the verified v0.1.0 testnet deployment; CCTP burns stay disabled until their deployment is verified.</p><a href="./developers.html">Inspect readiness ${arrow}</a></div>
+    <div class="boundary-card"><span class="live-dot"></span><h3>A deliberate boundary.</h3><p>Direct SAC is a separate Testnet path outside Keygate policy. Policy signing runs on the verified v0.1.0 testnet deployment; CCTP burns run against the same deployment with live Circle quotes — set up your route in the bridge setup panel before burning.</p><a href="./developers.html">Inspect readiness ${arrow}</a></div>
     <a class="workspace-link" href="./receive.html">Already have a transaction hash? ${arrow}</a>
   </aside>
   ${payment}
-</section>${review}`;
+</section>${section('bridge-setup')}${review}`;
 
 const receive = `${pageHeading('02 / RECEIVE WORKSPACE', 'Your address.<br><span>Your receipts.</span>', 'One public identity. No custody. Share your Testnet address and look up transaction outcomes directly on Stellar.')}
 <div class="workspace-content">${section('activity')}</div>
@@ -63,7 +63,7 @@ const receive = `${pageHeading('02 / RECEIVE WORKSPACE', 'Your address.<br><span
 const recovery = `${pageHeading('03 / RECOVERY WORKSPACE', 'Follow the proof.<br><span>Not the promise.</span>', 'A stalled transfer deserves a clear answer. Query Circle Iris Sandbox and distinguish a source burn, an attestation, and a destination mint.')}
 <div class="proof-rail shell" aria-label="CCTP verification stages, not transfer status"><span>01 / SOURCE BURN</span><i></i><span>02 / CIRCLE ATTESTATION</span><i></i><span>03 / DESTINATION MINT</span></div>
 <div class="workspace-content">${section('recovery')}</div>
-<section class="shell recovery-note"><div class="note-symbol">!</div><div><h3>No blind retries.</h3><p>A timeout is unknown, not failure. Keep your source hash, check the ledger, and inspect Circle’s response before initiating another transfer. Claim submission is not enabled in this preview.</p><a href="./receive.html">Look up the source transaction ${arrow}</a></div></section>`;
+<section class="shell recovery-note"><div class="note-symbol">!</div><div><h3>No blind retries.</h3><p>A timeout is unknown, not failure. Keep your source hash, check the ledger, and inspect Circle’s response before initiating another transfer. Once Circle attests, submit the destination claim from this page with your destination wallet.</p><a href="./receive.html">Look up the source transaction ${arrow}</a></div></section>`;
 
 const developers = `${pageHeading('04 / DEVELOPER WORKSPACE', 'Built in public.<br><span>Proved in code.</span>', 'A polished interface is the opening act. Review the contracts, reproduce the tests, challenge the boundaries, and contribute a real improvement.')}
 ${section('stack')}${section('evidence')}${section('readiness')}${section('contribute')}`;

@@ -12,6 +12,122 @@ export const TESTNET_KEYGATE_BREAKER = 'CCTZ5EUWWROUQIYHVRHGQKU4SA5LTZZFDI46NWH3
 export const TESTNET_KEYGATE_MULTISIG = 'CBH2X55EWCPXSALTSF54TKN2FPMDM46J7ITIHKYXME5GRXNVS6HYURXL';
 export const TESTNET_KEYGATE_PAYMENTS = 'CDYM4UQCPM64PVXBK7AWQWZEQPTCK6VHHYZBHCS5ELRTVVNP23QBQDNG';
 export const IRIS_SANDBOX = 'https://iris-api-sandbox.circle.com';
+/** Circle's CCTP V2 MessageTransmitter on EVM testnets (domain 0 and 6 share it). */
+export const MESSAGE_TRANSMITTER_V2 = '0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275';
+/** Native testnet USDC on Ethereum Sepolia (domain 0). */
+export const ETHEREUM_SEPOLIA_USDC = '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238';
+/** Native testnet USDC on Base Sepolia (domain 6). */
+export const BASE_SEPOLIA_USDC = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
+
+/** EVM destination chains the demo can claim on: Ethereum Sepolia (0) and Base Sepolia (6). */
+const DESTINATION_CHAINS = {
+  0: { name: 'Ethereum Sepolia', chainId: 11155111, chainIdHex: '0xaa36a7', usdc: ETHEREUM_SEPOLIA_USDC, transmitter: MESSAGE_TRANSMITTER_V2, explorer: 'https://sepolia.etherscan.io', explorerName: 'Sepolia Etherscan' },
+  6: { name: 'Base Sepolia', chainId: 84532, chainIdHex: '0x14a34', usdc: BASE_SEPOLIA_USDC, transmitter: MESSAGE_TRANSMITTER_V2, explorer: 'https://sepolia.basescan.org', explorerName: 'BaseScan' },
+};
+
+export function destinationChain(destinationDomain) {
+  const chain = DESTINATION_CHAINS[destinationDomain];
+  if (!chain) throw new Error('Destination claims in this demo are EVM only: Ethereum Sepolia (0) or Base Sepolia (6). A Solana claim needs the Solana program.');
+  return chain;
+}
+
+/**
+ * Picks the Standard-finality (2000) row from a Circle Iris fee quote and
+ * returns the fees as 6-decimal USDC strings. `minimumFee` and `forwardFee`
+ * are amounts in 6-decimal USDC units — not basis points — so the max fee
+ * the burn signs is the forwardFee "high" amount, not a percentage.
+ */
+export function parseIrisFeeQuote(rows, destinationDomain) {
+  if (!Array.isArray(rows)) throw new Error('Circle returned an unexpected fee quote.');
+  const standard = rows.find((row) => row && row.finalityThreshold === 2000);
+  if (!standard) throw new Error('Circle returned no Standard-finality (2000) fee quote.');
+  const minimumFee = Number(standard.minimumFee);
+  const forwardHigh = Number(standard.forwardFee?.high);
+  if (!Number.isInteger(minimumFee) || minimumFee < 0 || !Number.isInteger(forwardHigh) || forwardHigh < 0) throw new Error('Circle returned no valid Standard-finality fee quote.');
+  return { destinationDomain, minimumFee: formatUnits(BigInt(minimumFee), 6), forwardFeeHigh: formatUnits(BigInt(forwardHigh), 6), maxFee: formatUnits(BigInt(forwardHigh), 6) };
+}
+
+export function hexToBytes(value) {
+  if (typeof value !== 'string' || !/^0x(?:[0-9a-f]{2})+$/i.test(value)) throw new Error('Expected 0x-prefixed hex bytes.');
+  const bytes = new Uint8Array((value.length - 2) / 2);
+  for (let index = 0; index < bytes.length; index++) bytes[index] = parseInt(value.slice(2 + index * 2, 4 + index * 2), 16);
+  return bytes;
+}
+
+export function bytesToHex(bytes) {
+  return `0x${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/** keccak256('receiveMessage(bytes,bytes)') first 4 bytes — verified against ethers v6. */
+export const RECEIVE_MESSAGE_SELECTOR = '0x57ecfd28';
+
+function uint256(value) {
+  const bytes = new Uint8Array(32);
+  let remaining = BigInt(value);
+  for (let index = 31; index >= 0; index--) {
+    bytes[index] = Number(remaining & 0xffn);
+    remaining >>= 8n;
+  }
+  if (remaining !== 0n) throw new Error('Value does not fit in 256 bits.');
+  return bytes;
+}
+
+function abiEncodedBytes(value) {
+  const bytes = hexToBytes(value);
+  const padded = new Uint8Array(Math.ceil(bytes.length / 32) * 32);
+  padded.set(bytes);
+  return padded;
+}
+
+/** ABI calldata for MessageTransmitterV2.receiveMessage(message, attestation). */
+export function encodeReceiveMessage(message, attestation) {
+  const messageBytes = hexToBytes(message);
+  const attestationBytes = hexToBytes(attestation);
+  const messageOffset = 64;
+  const attestationOffset = 64 + 32 + Math.ceil(messageBytes.length / 32) * 32;
+  const parts = [
+    hexToBytes(RECEIVE_MESSAGE_SELECTOR),
+    uint256(BigInt(messageOffset)),
+    uint256(BigInt(attestationOffset)),
+    uint256(BigInt(messageBytes.length)),
+    abiEncodedBytes(message),
+    uint256(BigInt(attestationBytes.length)),
+    abiEncodedBytes(attestation),
+  ];
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const calldata = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) { calldata.set(part, at); at += part.length; }
+  return bytesToHex(calldata);
+}
+
+/** ABI calldata for ERC-20 balanceOf(account). Selector 0x70a08231. */
+export function encodeUsdcBalanceOf(address) {
+  validateEvmAddress(address);
+  return `0x70a08231${'0'.repeat(24)}${address.slice(2).toLowerCase()}`;
+}
+
+/** A 32-byte eth_call return value as a USDC minor-unit integer. */
+export function decodeUsdcBalance(value) {
+  if (typeof value !== 'string' || !/^0x[0-9a-f]{64}$/i.test(value)) throw new Error('Expected a 32-byte USDC balance response.');
+  return BigInt(value);
+}
+
+/**
+ * The parties that matter for a claim, read from a Circle CCTP V2 message
+ * (Circle technical guide offsets): the outer destinationCaller at byte 108
+ * — the only address allowed to call receiveMessage — and, inside the burn
+ * body, the mintRecipient at byte 148 + 36 and the amount at byte 148 + 68.
+ * A message is at least 376 bytes (148-byte header + 228-byte burn body).
+ */
+export function cctpMessageParties(message) {
+  const bytes = hexToBytes(message);
+  if (bytes.length < 376) throw new Error('CCTP message is shorter than the 376-byte V2 minimum.');
+  const addressAt = (offset) => bytesToHex(bytes.slice(offset + 12, offset + 32));
+  let amount = 0n;
+  for (const byte of bytes.slice(216, 248)) amount = (amount << 8n) + BigInt(byte);
+  return { destinationCaller: addressAt(108), mintRecipient: addressAt(184), amount };
+}
 
 export function parseAmount(value, decimals = 7) {
   if (typeof value !== 'string' || value.length > 48 || !new RegExp(`^(?:0|[1-9]\\d*)(?:\\.\\d{1,7})?$`).test(value)) {
