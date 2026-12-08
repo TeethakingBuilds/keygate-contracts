@@ -652,22 +652,36 @@ export const TX_RESULT_CODES = {
 };
 
 /**
- * The result code behind a rejected Soroban RPC submission. The RPC
- * returns `errorResult` in two shapes depending on the SDK: an already
- * parsed JSON object (`{ result: 'tx_bad_seq', ... }`) in SDK 17, or a
- * base64 TransactionResult XDR in older shapes. Both are decoded here;
- * the first version of this helper only handled the XDR shape and
- * reported every rejection as 'unreadable error result'.
+ * The result code behind a rejected Soroban RPC submission. The SDK's
+ * `sendTransaction` parses the RPC's `errorResultXdr` into a decoded
+ * `xdr.TransactionResult` instance — NOT the plain JSON object a raw
+ * `JSON.stringify` of the response suggests, and NOT a base64 string.
+ * Two earlier versions of this helper handled only the JSON and base64
+ * shapes and therefore reported every real rejection as 'unreadable
+ * error result'. All three shapes are handled now, and the fallback
+ * shows the raw value instead of hiding it.
  */
 export function decodeSubmissionError(response) {
   try {
     const result = response?.errorResult;
     if (!result) return 'no error result';
-    if (typeof result === 'object' && typeof result.result === 'string') return result.result;
     if (typeof result === 'string') {
+      try {
+        const parsed = JSON.parse(result);
+        if (parsed && typeof parsed.result === 'string') return parsed.result;
+      } catch { /* not JSON text; fall through to XDR */ }
       const decoded = xdr.TransactionResult.fromXDR(result, 'base64');
       const code = decoded.result.toXdrObject().code;
       return TX_RESULT_CODES[String(code)] ?? `txCode(${code})`;
+    }
+    if (typeof result === 'object') {
+      if (typeof result.result === 'string') return result.result;
+      const union = result.result;
+      if (union && typeof union.toXdrObject === 'function') {
+        const code = union.toXdrObject().code;
+        return TX_RESULT_CODES[String(code)] ?? `txCode(${code})`;
+      }
+      return `errorResult: ${JSON.stringify(result).slice(0, 120)}`;
     }
     return 'unreadable error result';
   } catch {
