@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Account, Address, Asset, Contract, Keypair, nativeToScVal, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { buildApprove, buildBridge, buildDirect, buildPolicy, buildSetBridgeRoute, buildSetPolicy, connect, decodeAllowed, decodeBridgeReceipt, decodeRemaining, decodeSpendingPolicy, decodeSubmissionError, destinationToBytes32, disconnect, evmAddressToBytes32, newPaymentReference, restore, signPrepared, supportedWalletIds, transactionHex, validStellarAddress, verifySigned } from './wallet.js';
-import { TESTNET_CCTP, TESTNET_USDC_ISSUER, TESTNET_USDC_SAC, TESTNET_KEYGATE_PAYMENTS, TESTNET_PASSPHRASE, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList, parseIrisFeeQuote, encodeReceiveMessage, destinationChain, decodeUsdcBalance, cctpMessageParties, encodeUsdcBalanceOf, hexToBytes, bytesToHex } from './web-core.js';
+import { TESTNET_CCTP, TESTNET_USDC_ISSUER, TESTNET_USDC_SAC, TESTNET_KEYGATE_PAYMENTS, TESTNET_PASSPHRASE, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList, parseIrisFeeQuote, encodeReceiveMessage, destinationChain, decodeUsdcBalance, cctpMessageParties, cctpMessageHeader, encodeUsdcBalanceOf, hexToBytes, bytesToHex } from './web-core.js';
 
 const payer = Keypair.random().publicKey();
 const recipient = Keypair.random().publicKey();
@@ -560,6 +560,16 @@ test('CCTP message parties come from the documented V2 offsets', () => {
   assert.equal(parties.mintRecipient, '0x1111111111111111111111111111111111111111');
   assert.equal(parties.amount, 1000000n);
   assert.throws(() => cctpMessageParties('0x' + '00'.repeat(375)));
+});
+test('CCTP message header carries the destination domain Iris v2 omits', () => {
+  // Header of the real burn message (Stellar 27 -> Base 6), padded out.
+  const bytes = new Uint8Array(376);
+  bytes.set(hexToBytes('0x000000010000001b00000006'), 0);
+  const header = cctpMessageHeader(bytesToHex(bytes));
+  assert.equal(header.version, 1);
+  assert.equal(header.sourceDomain, 27);
+  assert.equal(header.destinationDomain, 6);
+  assert.throws(() => cctpMessageHeader('0x00000001000000'));
 });
 test('USDC balanceOf calldata and balance decoding round-trip', () => {
   assert.equal(encodeUsdcBalanceOf('0x79939000005EB3f80D6A4900247C5fb55073733E'), `0x70a08231${'0'.repeat(24)}79939000005eb3f80d6a4900247c5fb55073733e`);

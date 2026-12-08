@@ -129,6 +129,19 @@ export function cctpMessageParties(message) {
   return { destinationCaller: addressAt(108), mintRecipient: addressAt(184), amount };
 }
 
+/**
+ * The CCTP V2 message header: version (bytes 0-3), source domain (4-7),
+ * destination domain (8-11), all big-endian uint32. Iris v2 does not
+ * report the destination domain on the message object, so the recovery
+ * page reads it from here instead of trusting the API field.
+ */
+export function cctpMessageHeader(message) {
+  const bytes = hexToBytes(message);
+  if (bytes.length < 12) throw new Error('CCTP message is shorter than the 12-byte V2 header.');
+  const u32 = (offset) => Number((BigInt(bytes[offset]) << 24n) | (BigInt(bytes[offset + 1]) << 16n) | (BigInt(bytes[offset + 2]) << 8n) | BigInt(bytes[offset + 3]));
+  return { version: u32(0), sourceDomain: u32(4), destinationDomain: u32(8) };
+}
+
 export function parseAmount(value, decimals = 7) {
   if (typeof value !== 'string' || value.length > 48 || !new RegExp(`^(?:0|[1-9]\\d*)(?:\\.\\d{1,7})?$`).test(value)) {
     throw new Error('Enter a positive decimal USDC amount without commas or exponents.');

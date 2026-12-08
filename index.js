@@ -1,4 +1,4 @@
-import { TESTNET_PASSPHRASE, IRIS_SANDBOX, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList, parseIrisFeeQuote, destinationChain, encodeReceiveMessage, encodeUsdcBalanceOf, decodeUsdcBalance, cctpMessageParties } from './web-core.js';
+import { TESTNET_PASSPHRASE, IRIS_SANDBOX, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList, parseIrisFeeQuote, destinationChain, encodeReceiveMessage, encodeUsdcBalanceOf, decodeUsdcBalance, cctpMessageParties, cctpMessageHeader } from './web-core.js';
 
 const $ = (id) => document.getElementById(id);
 const menuToggle = document.querySelector('.menu-toggle');
@@ -655,7 +655,12 @@ async function loadAttestation() {
       currentProof = { provider: IRIS_SANDBOX, sourceDomain: 27, sourceTransaction: hash, messages: response.messages };
       $('download-attestation').disabled = false;
       const attested = response.messages.find((message) => circleState(message).attested);
-      const claimDomain = Number(attested?.destinationDomain);
+      let claimDomain = Number(attested?.destinationDomain);
+      if (![0, 5, 6].includes(claimDomain) && typeof attested?.message === 'string') {
+        // Iris v2 does not report destinationDomain on the message; it is
+        // encoded in the CCTP message header (bytes 8-11).
+        try { claimDomain = cctpMessageHeader(attested.message).destinationDomain; } catch { /* leave unusable; reported below */ }
+      }
       if (attested && [0, 6].includes(claimDomain) && typeof attested.message === 'string' && typeof attested.attestation === 'string') {
         currentClaim = { destinationDomain: claimDomain, message: attested.message, attestation: attested.attestation };
         setDisabled('claim-destination', false);
