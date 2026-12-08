@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Account, Address, Asset, Keypair, nativeToScVal, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
-import { buildApprove, buildBridge, buildDirect, buildPolicy, buildSetBridgeRoute, buildSetPolicy, connect, decodeAllowed, decodeBridgeReceipt, decodeRemaining, decodeSpendingPolicy, destinationToBytes32, disconnect, evmAddressToBytes32, newPaymentReference, restore, signPrepared, supportedWalletIds, transactionHex, validStellarAddress, verifySigned } from './wallet.js';
+import { buildApprove, buildBridge, buildDirect, buildPolicy, buildSetBridgeRoute, buildSetPolicy, connect, decodeAllowed, decodeBridgeReceipt, decodeRemaining, decodeSpendingPolicy, decodeSubmissionError, destinationToBytes32, disconnect, evmAddressToBytes32, newPaymentReference, restore, signPrepared, supportedWalletIds, transactionHex, validStellarAddress, verifySigned } from './wallet.js';
 import { TESTNET_CCTP, TESTNET_USDC_ISSUER, TESTNET_USDC_SAC, TESTNET_KEYGATE_PAYMENTS, TESTNET_PASSPHRASE, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList, parseIrisFeeQuote, encodeReceiveMessage, destinationChain, decodeUsdcBalance, cctpMessageParties, encodeUsdcBalanceOf, hexToBytes, bytesToHex } from './web-core.js';
 
 const payer = Keypair.random().publicKey();
@@ -275,6 +275,24 @@ test('struct maps are key-sorted, or the host refuses the simulation', () => {
   });
   const intent = bridge.operations[0].func.invokeContract.args.map(scValToNative)[1];
   assert.deepEqual(Object.keys(intent), [...Object.keys(intent)].sort());
+});
+test('rejected submissions decode to their ledger result code', () => {
+  // The bridge-route retries kept failing with a generic message while the
+  // RPC actually returns the code (txBadSeq, txBadAuth, ...) in errorResult.
+  const badSeq = new xdr.TransactionResult({
+    feeCharged: 0n,
+    result: xdr.TransactionResultResult.txBadSeq(),
+    ext: xdr.TransactionResultExt.v0(),
+  }).toXDR('base64');
+  assert.equal(decodeSubmissionError({ errorResult: badSeq }), 'txBadSeq');
+  const failed = new xdr.TransactionResult({
+    feeCharged: 0n,
+    result: xdr.TransactionResultResult.txFailed([]),
+    ext: xdr.TransactionResultExt.v0(),
+  }).toXDR('base64');
+  assert.equal(decodeSubmissionError({ errorResult: failed }), 'txFailed');
+  assert.equal(decodeSubmissionError({}), 'no error result');
+  assert.equal(decodeSubmissionError({ errorResult: 'not-xdr' }), 'unreadable error result');
 });
 test('bridge receipts decode, including an absent receipt', () => {
   const reference = new Uint8Array(32).fill(9);
