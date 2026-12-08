@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Account, Address, Asset, Keypair, nativeToScVal, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
-import { buildDirect, buildPolicy, connect, decodeAllowed, decodeRemaining, decodeSpendingPolicy, disconnect, newPaymentReference, restore, signPrepared, supportedWalletIds, transactionHex, validStellarAddress, verifySigned } from './wallet.js';
-import { TESTNET_USDC_ISSUER, TESTNET_USDC_SAC, TESTNET_KEYGATE_PAYMENTS, TESTNET_PASSPHRASE, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList } from './web-core.js';
+import { buildApprove, buildBridge, buildDirect, buildPolicy, buildSetBridgeRoute, buildSetPolicy, connect, decodeAllowed, decodeBridgeReceipt, decodeRemaining, decodeSpendingPolicy, destinationToBytes32, disconnect, evmAddressToBytes32, newPaymentReference, restore, signPrepared, supportedWalletIds, transactionHex, validStellarAddress, verifySigned } from './wallet.js';
+import { TESTNET_CCTP, TESTNET_USDC_ISSUER, TESTNET_USDC_SAC, TESTNET_KEYGATE_PAYMENTS, TESTNET_PASSPHRASE, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList } from './web-core.js';
 
 const payer = Keypair.random().publicKey();
 const recipient = Keypair.random().publicKey();
@@ -162,6 +162,120 @@ test('policy reads decode the contract shapes, including an absent policy', () =
   assert.equal(decodeAllowed(nativeToScVal(true, { type: 'bool' })), true);
   assert.equal(decodeAllowed(nativeToScVal(false, { type: 'bool' })), false);
   assert.throws(() => decodeSpendingPolicy(xdr.ScVal.scvMap([])), /missing field/);
+});
+test('EVM addresses left-pad to 32 bytes; other chains keep their own form', () => {
+  const padded = evmAddressToBytes32('0x79939000005EB3f80D6A4900247C5fb55073733E');
+  assert.equal(padded.length, 32);
+  assert.deepEqual(Array.from(padded.slice(0, 12)), new Array(12).fill(0));
+  assert.equal(padded[12], 0x79);
+  assert.equal(padded[31], 0x3e);
+  assert.throws(() => evmAddressToBytes32('0x1234'));
+  assert.equal(destinationToBytes32(6, '0x79939000005EB3f80D6A4900247C5fb55073733E').length, 32);
+  assert.equal(destinationToBytes32(5, 'So11111111111111111111111111111111111111112').length, 32);
+  assert.throws(() => destinationToBytes32(27, '0x79939000005EB3f80D6A4900247C5fb55073733E'), /Unsupported bridge domain/);
+});
+test('bridge builds exactly the payments bridge invocation', () => {
+  const reference = new Uint8Array(32).fill(9);
+  const deadline = Math.floor(Date.now() / 1000) + 3600;
+  const transaction = buildBridge(new Account(payer, '12'), {
+    address: payer,
+    destinationDomain: 6,
+    mintRecipient: '0x79939000005EB3f80D6A4900247C5fb55073733E',
+    destinationCaller: '0x79939000005EB3f80D6A4900247C5fb55073733E',
+    amount: '1',
+    maxFee: '0.052472',
+    minFinalityThreshold: 2000,
+    reference,
+    deadline,
+  });
+  assert.equal(transaction.source, payer);
+  assert.equal(transaction.operations.length, 1);
+  const invocation = transaction.operations[0].func.invokeContract;
+  assert.equal(Address.fromScAddress(invocation.contractAddress).toString(), TESTNET_KEYGATE_PAYMENTS);
+  assert.equal(invocation.functionName.toString(), 'bridge');
+  const args = invocation.args.map(scValToNative);
+  assert.equal(args[0], payer);
+  const intent = args[1];
+  assert.equal(intent.destination_domain, 6);
+  assert.deepEqual(Array.from(intent.mint_recipient), Array.from(evmAddressToBytes32('0x79939000005EB3f80D6A4900247C5fb55073733E')));
+  assert.deepEqual(Array.from(intent.destination_caller), Array.from(evmAddressToBytes32('0x79939000005EB3f80D6A4900247C5fb55073733E')));
+  assert.equal(intent.amount, 10_000_000n);
+  assert.equal(intent.max_fee, 524_720n);
+  assert.equal(intent.min_finality_threshold, 2000);
+  assert.deepEqual(Array.from(intent.reference), Array.from(reference));
+  assert.equal(intent.deadline, BigInt(deadline));
+  assert.deepEqual(args[2], []);
+});
+test('bridge refuses a bad domain, short reference, stale deadline, fast transfer, bad fee and lost precision', () => {
+  const reference = newPaymentReference();
+  const deadline = Math.floor(Date.now() / 1000) + 3600;
+  const base = { address: payer, destinationDomain: 6, mintRecipient: '0x79939000005EB3f80D6A4900247C5fb55073733E', destinationCaller: '0x79939000005EB3f80D6A4900247C5fb55073733E', amount: '1', maxFee: '0.052472', minFinalityThreshold: 2000, reference, deadline };
+  assert.throws(() => buildBridge(new Account(payer, '1'), { ...base, destinationDomain: 27 }), /Unsupported bridge domain/);
+  assert.throws(() => buildBridge(new Account(payer, '1'), { ...base, reference: new Uint8Array(31) }), /32 bytes/);
+  assert.throws(() => buildBridge(new Account(payer, '1'), { ...base, deadline: Math.floor(Date.now() / 1000) + 8 * 24 * 3600 }), /7 days/);
+  assert.throws(() => buildBridge(new Account(payer, '1'), { ...base, minFinalityThreshold: 1000 }), /2000 or more/);
+  assert.throws(() => buildBridge(new Account(payer, '1'), { ...base, maxFee: '1' }), /below the burn amount/);
+  assert.doesNotThrow(() => buildBridge(new Account(payer, '1'), { ...base, maxFee: '0.0524720' }));
+  assert.throws(() => buildBridge(new Account(payer, '1'), { ...base, amount: '1.1234567' }), /at most 6 non-zero decimal places/);
+});
+test('approve builds the USDC allowance for the CCTP messenger', () => {
+  const transaction = buildApprove(new Account(payer, '1'), { address: payer, amount: '5', expirationLedger: 12345 });
+  assert.equal(transaction.operations.length, 1);
+  const invocation = transaction.operations[0].func.invokeContract;
+  assert.equal(Address.fromScAddress(invocation.contractAddress).toString(), TESTNET_USDC_SAC);
+  assert.equal(invocation.functionName.toString(), 'approve');
+  const args = invocation.args.map(scValToNative);
+  assert.equal(args[0], payer);
+  assert.equal(args[1], TESTNET_CCTP);
+  assert.equal(args[2], 50_000_000n);
+  assert.equal(args[3], 12345);
+});
+test('route and policy setup build their payments invocations', () => {
+  const route = buildSetBridgeRoute(new Account(payer, '1'), { address: payer, destinationDomain: 6, enabled: true });
+  const routeInvocation = route.operations[0].func.invokeContract;
+  assert.equal(routeInvocation.functionName.toString(), 'set_bridge_route');
+  const routeArgs = routeInvocation.args.map(scValToNative);
+  assert.equal(routeArgs[0], payer);
+  assert.equal(routeArgs[1], 6);
+  assert.equal(routeArgs[2], true);
+  assert.deepEqual(routeArgs[3], []);
+
+  const policy = buildSetPolicy(new Account(payer, '1'), { address: payer, dailyLimit: '10', monthlyLimit: '100', approvalAbove: '10', approvers: [], approvalThreshold: 0, allowlistOnly: false });
+  const policyInvocation = policy.operations[0].func.invokeContract;
+  assert.equal(policyInvocation.functionName.toString(), 'set_policy');
+  const policyArgs = policyInvocation.args.map(scValToNative);
+  assert.equal(policyArgs[0], payer);
+  const struct = policyArgs[1];
+  assert.equal(struct.daily_limit, 100_000_000n);
+  assert.equal(struct.monthly_limit, 1_000_000_000n);
+  assert.equal(struct.approval_above, 100_000_000n);
+  assert.deepEqual(struct.approvers, []);
+  assert.equal(struct.approval_threshold, 0);
+  assert.equal(struct.allowlist_only, false);
+  assert.deepEqual(policyArgs[2], []);
+});
+test('bridge receipts decode, including an absent receipt', () => {
+  const reference = new Uint8Array(32).fill(9);
+  const mintRecipient = evmAddressToBytes32('0x79939000005EB3f80D6A4900247C5fb55073733E');
+  const receipt = xdr.ScVal.scvMap([
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('reference'), val: xdr.ScVal.scvBytes(reference) }),
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('from'), val: new Address(payer).toScVal() }),
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('destination_domain'), val: nativeToScVal(6, { type: 'u32' }) }),
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('mint_recipient'), val: xdr.ScVal.scvBytes(mintRecipient) }),
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('amount'), val: nativeToScVal(10_000_000n, { type: 'i128' }) }),
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('max_fee'), val: nativeToScVal(524_720n, { type: 'i128' }) }),
+    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('timestamp'), val: nativeToScVal(1_795_630_238n, { type: 'u64' }) }),
+  ]);
+  assert.deepEqual(decodeBridgeReceipt(receipt), {
+    reference,
+    from: payer,
+    destinationDomain: 6,
+    mintRecipient,
+    amount: 10_000_000n,
+    maxFee: 524_720n,
+    timestamp: 1_795_630_238,
+  });
+  assert.equal(decodeBridgeReceipt(xdr.ScVal.scvLedgerKeyContractInstance()), null);
 });
 test('wallet response must contain the exact reviewed transaction and payer signature', () => {
   const key = Keypair.random();

@@ -605,6 +605,87 @@ fn bridge_route_must_be_enabled_for_payer() {
 }
 
 #[test]
+fn bridge_rejects_a_past_or_too_far_deadline() {
+    let f = Fixture::new(1_000);
+    f.install(
+        &f.policy_without_approvals(10_000_000, 50_000_000),
+        &f.no_approvals(),
+    );
+    f.client()
+        .set_bridge_route(&f.payer, &6, &true, &f.no_approvals());
+
+    // The ledger is at 1_000: a deadline of 999 is already past.
+    let mut past = f.bridge_intent(6, 1_000_000, 2_000, 1);
+    past.deadline = 999;
+    assert!(matches!(
+        f.client().try_bridge(&f.payer, &past, &f.no_approvals()),
+        Err(Ok(Error::InvalidDeadline))
+    ));
+    // More than the 7-day intent lifetime out is also refused.
+    let mut far = f.bridge_intent(6, 1_000_000, 2_000, 1);
+    far.deadline = 1_000 + 7 * 24 * 3_600 + 1;
+    assert!(matches!(
+        f.client().try_bridge(&f.payer, &far, &f.no_approvals()),
+        Err(Ok(Error::InvalidDeadline))
+    ));
+}
+
+#[test]
+fn bridge_rejects_a_fee_cap_at_or_above_the_amount() {
+    let f = Fixture::new(1_000);
+    f.install(
+        &f.policy_without_approvals(10_000_000, 50_000_000),
+        &f.no_approvals(),
+    );
+    f.client()
+        .set_bridge_route(&f.payer, &6, &true, &f.no_approvals());
+
+    // The cap is the most the caller accepts, so it must sit below the burn.
+    let mut equal = f.bridge_intent(6, 1_000_000, 2_000, 1);
+    equal.max_fee = 1_000_000;
+    assert!(matches!(
+        f.client().try_bridge(&f.payer, &equal, &f.no_approvals()),
+        Err(Ok(Error::InvalidBridgeAmount))
+    ));
+    let mut above = f.bridge_intent(6, 1_000_000, 2_000, 1);
+    above.max_fee = 1_000_001;
+    assert!(matches!(
+        f.client().try_bridge(&f.payer, &above, &f.no_approvals()),
+        Err(Ok(Error::InvalidBridgeAmount))
+    ));
+}
+
+#[test]
+fn bridge_rejects_a_reused_reference() {
+    let f = Fixture::new(1_000);
+    f.install(
+        &f.policy_without_approvals(10_000_000, 50_000_000),
+        &f.no_approvals(),
+    );
+    f.client()
+        .set_bridge_route(&f.payer, &6, &true, &f.no_approvals());
+
+    let mut intent = f.bridge_intent(6, 1_000_000, 2_000, 1);
+    intent.max_fee = 10_000;
+    let receipt: BridgeReceipt = f.client().bridge(&f.payer, &intent, &f.no_approvals());
+    assert_eq!(receipt.amount, 1_000_000);
+
+    // The same payer + reference is a replay, not a second burn.
+    assert!(matches!(
+        f.client().try_bridge(&f.payer, &intent, &f.no_approvals()),
+        Err(Ok(Error::DuplicateReference))
+    ));
+    // The receipt of the first burn is still the one on record.
+    assert_eq!(
+        f.client()
+            .bridge_receipt(&f.payer, &f.reference(1))
+            .unwrap()
+            .amount,
+        1_000_000
+    );
+}
+
+#[test]
 fn admin_handover_is_two_step() {
     let f = Fixture::new(1_000);
     let next = Address::generate(&f.env);

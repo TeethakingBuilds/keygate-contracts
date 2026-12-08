@@ -1,5 +1,5 @@
 import { Contract, StrKey, TransactionBuilder, Networks, BASE_FEE, Address, nativeToScVal, scValToNative, rpc, Keypair, xdr } from '@stellar/stellar-sdk';
-import { TESTNET_RPC, TESTNET_PASSPHRASE, TESTNET_USDC_SAC, TESTNET_USDC_ISSUER, TESTNET_KEYGATE_PAYMENTS, parseAmount, formatUnits } from './web-core.js';
+import { TESTNET_RPC, TESTNET_PASSPHRASE, TESTNET_USDC_SAC, TESTNET_USDC_ISSUER, TESTNET_KEYGATE_PAYMENTS, TESTNET_CCTP, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress } from './web-core.js';
 
 const server = new rpc.Server(TESTNET_RPC, { timeout: 15000 });
 
@@ -200,6 +200,29 @@ function u32Field(fields, name, context) {
   return Number(value.value);
 }
 
+function u64Field(fields, name, context) {
+  const value = fields.get(name);
+  if (value === undefined) throw new Error(`${context}: missing field '${name}'`);
+  if (value.type !== 'scvU64') throw new Error(`${context}.${name}: expected u64, got ${value.type}`);
+  return BigInt(String(value.value));
+}
+
+function bytesField(fields, name, context) {
+  const value = fields.get(name);
+  if (value === undefined) throw new Error(`${context}: missing field '${name}'`);
+  if (value.type !== 'scvBytes') throw new Error(`${context}.${name}: expected bytes, got ${value.type}`);
+  const bytes = value.value instanceof Uint8Array ? value.value : value.value?.value;
+  if (!(bytes instanceof Uint8Array)) throw new Error(`${context}.${name}: expected bytes, got ${typeof value.value}`);
+  return bytes;
+}
+
+function addressField(fields, name, context) {
+  const value = fields.get(name);
+  if (value === undefined) throw new Error(`${context}: missing field '${name}'`);
+  if (value.type !== 'scvAddress') throw new Error(`${context}.${name}: expected address, got ${value.type}`);
+  return Address.fromScAddress(value.value).toString();
+}
+
 function boolField(fields, name, context) {
   const value = fields.get(name);
   if (value === undefined) throw new Error(`${context}: missing field '${name}'`);
@@ -226,7 +249,20 @@ export function decodeSpendingPolicy(retval) {
   };
 }
 
-/** `remaining` in `keygate-payments`: the `(daily, monthly)` headroom pair. */
+/** `BridgeReceipt` in `keygate-payments`, or `null` when no burn is recorded. */
+export function decodeBridgeReceipt(retval) {
+  if (retval.type === NONE_TAG) return null;
+  const fields = mapFields(retval, 'bridge_receipt');
+  return {
+    reference: bytesField(fields, 'reference', 'bridge_receipt'),
+    from: addressField(fields, 'from', 'bridge_receipt'),
+    destinationDomain: u32Field(fields, 'destination_domain', 'bridge_receipt'),
+    mintRecipient: bytesField(fields, 'mint_recipient', 'bridge_receipt'),
+    amount: i128Field(fields, 'amount', 'bridge_receipt'),
+    maxFee: i128Field(fields, 'max_fee', 'bridge_receipt'),
+    timestamp: Number(u64Field(fields, 'timestamp', 'bridge_receipt')),
+  };
+}
 export function decodeRemaining(retval) {
   if (retval.type !== 'scvVec' || retval.value.length !== 2) throw new Error('remaining: expected a (daily, monthly) pair');
   const [daily, monthly] = retval.value;
@@ -310,6 +346,243 @@ export async function preparePolicy({ address, recipient, amount }) {
   }
   const ready = rpc.assembleTransaction(transaction, simulation).build();
   return { xdr: ready.toXDR(), hash: transactionHex(ready), address, recipient, amount, fee: ready.fee, expiresAt: Number(ready.timeBounds.maxTime), route: 'policy', reference: Array.from(reference, (byte) => byte.toString(16).padStart(2, '0')).join(''), deadline, payments: TESTNET_KEYGATE_PAYMENTS };
+}
+
+/** Circle's destination domains the payments contract accepts: Ethereum 0, Solana 5, Base 6. */
+export const SUPPORTED_BRIDGE_DOMAINS = [0, 5, 6];
+
+/** A 20-byte EVM address, left-padded with zeros to the 32 bytes CCTP expects. */
+export function evmAddressToBytes32(value) {
+  validateEvmAddress(value);
+  const bytes = new Uint8Array(32);
+  for (let index = 0; index < 20; index++) {
+    bytes[12 + index] = parseInt(value.slice(2 + index * 2, 4 + index * 2), 16);
+  }
+  return bytes;
+}
+
+/** A destination address in the form its chain expects, as 32 bytes. */
+export function destinationToBytes32(destinationDomain, value) {
+  if (destinationDomain === 5) return decodeSolanaAddress(value);
+  if (destinationDomain === 0 || destinationDomain === 6) return evmAddressToBytes32(value);
+  throw new Error('Unsupported bridge domain: use 0 (Ethereum), 5 (Solana) or 6 (Base).');
+}
+
+/** A Soroban struct as a symbol-keyed map, in the Rust field order. */
+function structScVal(entries) {
+  return xdr.ScVal.scvMap(
+    entries.map(([key, value]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(key), val: value })),
+  );
+}
+
+/**
+ * The fee cap is a USDC decimal like the amount, but zero is a valid cap —
+ * `parseAmount` refuses zero, so zero is handled here instead of through it.
+ */
+function parseMaxFee(value) {
+  if (/^0(?:\.0{1,6})?$/.test(value)) return 0n;
+  return parseAmount(value, 6) * 10n;
+}
+
+export function buildBridge(
+  account,
+  { address, destinationDomain, mintRecipient, destinationCaller, amount, maxFee, minFinalityThreshold, reference, deadline },
+) {
+  validStellarAddress(address);
+  if (account.accountId() !== address) throw new Error('Transaction source does not match the payer.');
+  if (!SUPPORTED_BRIDGE_DOMAINS.includes(destinationDomain)) throw new Error('Unsupported bridge domain: use 0 (Ethereum), 5 (Solana) or 6 (Base).');
+  if (!(reference instanceof Uint8Array) || reference.length !== 32) throw new Error('Bridge reference must be exactly 32 bytes.');
+  if (!Number.isInteger(deadline) || deadline <= 0) throw new Error('Bridge deadline must be unix seconds in the future.');
+  if (deadline > Math.floor(Date.now() / 1000) + 7 * 24 * 3600) throw new Error('Bridge deadline must be within 7 days — the contract refuses longer intents.');
+  if (!Number.isInteger(minFinalityThreshold) || minFinalityThreshold < 2000) throw new Error('CCTP Standard Transfer needs a finality threshold of 2000 or more — Fast Transfer is not supported.');
+  // CCTP burns whole 6-decimal units: parse at 6 decimals, then scale to stroops.
+  const amountStroops = parseAmount(amount, 6) * 10n;
+  const maxFeeStroops = parseMaxFee(maxFee);
+  if (maxFeeStroops < 0n || maxFeeStroops >= amountStroops) throw new Error('The fee cap must be at least 0 and below the burn amount.');
+  return new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: TESTNET_PASSPHRASE })
+    .addOperation(new Contract(TESTNET_KEYGATE_PAYMENTS).call(
+      'bridge',
+      new Address(address).toScVal(),
+      structScVal([
+        ['destination_domain', nativeToScVal(destinationDomain, { type: 'u32' })],
+        ['mint_recipient', xdr.ScVal.scvBytes(destinationToBytes32(destinationDomain, mintRecipient))],
+        ['destination_caller', xdr.ScVal.scvBytes(destinationToBytes32(destinationDomain, destinationCaller))],
+        ['amount', nativeToScVal(amountStroops, { type: 'i128' })],
+        ['max_fee', nativeToScVal(maxFeeStroops, { type: 'i128' })],
+        ['min_finality_threshold', nativeToScVal(minFinalityThreshold, { type: 'u32' })],
+        ['reference', xdr.ScVal.scvBytes(reference)],
+        ['deadline', nativeToScVal(BigInt(deadline), { type: 'u64' })],
+      ]),
+      xdr.ScVal.scvVec([]),
+    ))
+    .setTimeout(180).build();
+}
+
+/**
+ * Prepares a guarded CCTP burn the same way `preparePolicy` prepares a
+ * payment: the policy, route, allowance and headroom are all checked before
+ * the user is asked to sign, so a refusal is a readable message, not a
+ * failed transaction. The messenger needs a USDC allowance for the burn
+ * amount — see `prepareApprove` — and the route must already be enabled —
+ * see `prepareSetBridgeRoute`.
+ */
+export async function prepareBridge({ address, destinationDomain, mintRecipient, destinationCaller, amount, maxFee, minFinalityThreshold = 2000 }) {
+  validStellarAddress(address);
+  if (!SUPPORTED_BRIDGE_DOMAINS.includes(destinationDomain)) throw new Error('Unsupported bridge domain: use 0 (Ethereum), 5 (Solana) or 6 (Base).');
+  const account = await server.getAccount(address);
+  const units = parseAmount(amount, 6) * 10n;
+  const policy = decodeSpendingPolicy(await simulateRead(account, TESTNET_KEYGATE_PAYMENTS, 'policy', [new Address(address).toScVal()]));
+  if (policy === null) throw new Error('No spending policy is set for this account on the Keygate payments contract. Set one before bridging.');
+  const routeAllowed = decodeAllowed(await simulateRead(account, TESTNET_KEYGATE_PAYMENTS, 'bridge_route_allowed', [new Address(address).toScVal(), nativeToScVal(destinationDomain, { type: 'u32' })]));
+  if (!routeAllowed) throw new Error(`Bridge route to domain ${destinationDomain} is not enabled for this account. Enable the route before burning.`);
+  const allowance = await simulateRead(account, TESTNET_USDC_SAC, 'allowance', [new Address(address).toScVal(), new Address(TESTNET_CCTP).toScVal()]);
+  if (allowance.type !== 'scvI128') throw new Error('USDC allowance read returned an unexpected value.');
+  const allowanceUnits = allowance.value.hi * (1n << 64n) + allowance.value.lo;
+  if (allowanceUnits < units) throw new Error(`The CCTP messenger may only spend ${formatUnits(allowanceUnits)} USDC for this account — approve at least ${formatUnits(units)} USDC before burning.`);
+  const remaining = decodeRemaining(await simulateRead(account, TESTNET_KEYGATE_PAYMENTS, 'remaining', [new Address(address).toScVal()]));
+  if (units > remaining.daily) throw new Error(`Amount exceeds the daily headroom (${formatUnits(remaining.daily)} USDC left today).`);
+  if (units > remaining.monthly) throw new Error(`Amount exceeds the monthly headroom (${formatUnits(remaining.monthly)} USDC left this month).`);
+  if (units > policy.approvalAbove && policy.approvalThreshold > 0) throw new Error('This amount is above the policy approval threshold, so co-signers must approve it — the wallet flow cannot attach their signatures. Burn a smaller amount or arrange approvals first.');
+  const reference = newPaymentReference();
+  const deadline = Math.floor(Date.now() / 1000) + 3600;
+  const transaction = buildBridge(account, { address, destinationDomain, mintRecipient, destinationCaller, amount, maxFee, minFinalityThreshold, reference, deadline });
+  const simulation = await server.simulateTransaction(transaction);
+  if (rpc.Api.isSimulationError(simulation)) throw new Error(`Simulation refused: ${simulation.error}`);
+  if (rpc.Api.isSimulationRestore(simulation)) throw new Error('Restore archived ledger data before sending.');
+  if (!simulation.result) throw new Error('Simulation returned no execution result.');
+  for (const entry of simulation.result.auth ?? []) {
+    if (entry.credentials.type !== 'sorobanCredentialsSourceAccount') {
+      throw new Error('This account requires additional authorization. Multisig/smart-account signing is not enabled in the bridge wallet flow.');
+    }
+  }
+  const ready = rpc.assembleTransaction(transaction, simulation).build();
+  return { xdr: ready.toXDR(), hash: transactionHex(ready), address, destinationDomain, mintRecipient, destinationCaller, amount, maxFee, minFinalityThreshold, fee: ready.fee, expiresAt: Number(ready.timeBounds.maxTime), route: 'bridge', reference: Array.from(reference, (byte) => byte.toString(16).padStart(2, '0')).join(''), deadline, payments: TESTNET_KEYGATE_PAYMENTS, messenger: TESTNET_CCTP };
+}
+
+export function buildApprove(account, { address, amount, expirationLedger }) {
+  validStellarAddress(address);
+  if (account.accountId() !== address) throw new Error('Transaction source does not match the payer.');
+  if (!Number.isInteger(expirationLedger) || expirationLedger <= 0) throw new Error('Approval expiration must be a ledger number in the future.');
+  return new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: TESTNET_PASSPHRASE })
+    .addOperation(new Contract(TESTNET_USDC_SAC).call(
+      'approve',
+      new Address(address).toScVal(),
+      new Address(TESTNET_CCTP).toScVal(),
+      nativeToScVal(parseAmount(amount), { type: 'i128' }),
+      nativeToScVal(expirationLedger, { type: 'u32' }),
+    ))
+    .setTimeout(180).build();
+}
+
+/**
+ * Approves the CCTP messenger to spend this account's USDC — the allowance
+ * `bridge()` needs before it can burn. The approval lasts 100,000 ledgers
+ * (about six days at five seconds a ledger) and covers only the messenger.
+ */
+export async function prepareApprove({ address, amount }) {
+  validStellarAddress(address);
+  const account = await server.getAccount(address);
+  const latestLedger = await server.getLatestLedger();
+  const expirationLedger = latestLedger.sequence + 100_000;
+  const transaction = buildApprove(account, { address, amount, expirationLedger });
+  const simulation = await server.simulateTransaction(transaction);
+  if (rpc.Api.isSimulationError(simulation)) throw new Error(`Simulation refused: ${simulation.error}`);
+  if (rpc.Api.isSimulationRestore(simulation)) throw new Error('Restore archived ledger data before sending.');
+  if (!simulation.result) throw new Error('Simulation returned no execution result.');
+  for (const entry of simulation.result.auth ?? []) {
+    if (entry.credentials.type !== 'sorobanCredentialsSourceAccount') {
+      throw new Error('This account requires additional authorization. Multisig/smart-account signing is not enabled in the approve wallet flow.');
+    }
+  }
+  const ready = rpc.assembleTransaction(transaction, simulation).build();
+  return { xdr: ready.toXDR(), hash: transactionHex(ready), address, amount, fee: ready.fee, expiresAt: Number(ready.timeBounds.maxTime), expirationLedger, route: 'approve', token: TESTNET_USDC_SAC, spender: TESTNET_CCTP };
+}
+
+export function buildSetBridgeRoute(account, { address, destinationDomain, enabled }) {
+  validStellarAddress(address);
+  if (account.accountId() !== address) throw new Error('Transaction source does not match the payer.');
+  if (!SUPPORTED_BRIDGE_DOMAINS.includes(destinationDomain)) throw new Error('Unsupported bridge domain: use 0 (Ethereum), 5 (Solana) or 6 (Base).');
+  return new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: TESTNET_PASSPHRASE })
+    .addOperation(new Contract(TESTNET_KEYGATE_PAYMENTS).call(
+      'set_bridge_route',
+      new Address(address).toScVal(),
+      nativeToScVal(destinationDomain, { type: 'u32' }),
+      nativeToScVal(enabled, { type: 'bool' }),
+      xdr.ScVal.scvVec([]),
+    ))
+    .setTimeout(180).build();
+}
+
+/**
+ * Enables or disables one bridge route for the connected account. The account
+ * must already have a policy; enabling needs the policy's quorum when the
+ * threshold is above zero, and the wallet flow passes no co-signers.
+ */
+export async function prepareSetBridgeRoute({ address, destinationDomain, enabled }) {
+  validStellarAddress(address);
+  if (!SUPPORTED_BRIDGE_DOMAINS.includes(destinationDomain)) throw new Error('Unsupported bridge domain: use 0 (Ethereum), 5 (Solana) or 6 (Base).');
+  const account = await server.getAccount(address);
+  const policy = decodeSpendingPolicy(await simulateRead(account, TESTNET_KEYGATE_PAYMENTS, 'policy', [new Address(address).toScVal()]));
+  if (policy === null) throw new Error('No spending policy is set for this account on the Keygate payments contract. Set one before enabling a bridge route.');
+  if (enabled && policy.approvalThreshold > 0) throw new Error('This policy needs co-signers to enable a route, and the wallet flow cannot attach their signatures. Set a threshold-0 policy first, or enable the route another way.');
+  const transaction = buildSetBridgeRoute(account, { address, destinationDomain, enabled });
+  const simulation = await server.simulateTransaction(transaction);
+  if (rpc.Api.isSimulationError(simulation)) throw new Error(`Simulation refused: ${simulation.error}`);
+  if (rpc.Api.isSimulationRestore(simulation)) throw new Error('Restore archived ledger data before sending.');
+  if (!simulation.result) throw new Error('Simulation returned no execution result.');
+  for (const entry of simulation.result.auth ?? []) {
+    if (entry.credentials.type !== 'sorobanCredentialsSourceAccount') {
+      throw new Error('This account requires additional authorization. Multisig/smart-account signing is not enabled in the route wallet flow.');
+    }
+  }
+  const ready = rpc.assembleTransaction(transaction, simulation).build();
+  return { xdr: ready.toXDR(), hash: transactionHex(ready), address, destinationDomain, enabled, fee: ready.fee, expiresAt: Number(ready.timeBounds.maxTime), route: 'set_bridge_route', payments: TESTNET_KEYGATE_PAYMENTS };
+}
+
+export function buildSetPolicy(account, { address, dailyLimit, monthlyLimit, approvalAbove, approvers = [], approvalThreshold = 0, allowlistOnly = false }) {
+  validStellarAddress(address);
+  if (account.accountId() !== address) throw new Error('Transaction source does not match the payer.');
+  for (const approver of approvers) validStellarAddress(approver);
+  if (!Number.isInteger(approvalThreshold) || approvalThreshold < 0) throw new Error('Approval threshold must be a whole number, 0 or more.');
+  if (approvalThreshold > approvers.length) throw new Error('Approval threshold cannot exceed the number of approvers.');
+  return new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: TESTNET_PASSPHRASE })
+    .addOperation(new Contract(TESTNET_KEYGATE_PAYMENTS).call(
+      'set_policy',
+      new Address(address).toScVal(),
+      structScVal([
+        ['daily_limit', nativeToScVal(parseAmount(dailyLimit), { type: 'i128' })],
+        ['monthly_limit', nativeToScVal(parseAmount(monthlyLimit), { type: 'i128' })],
+        ['approval_above', nativeToScVal(parseAmount(approvalAbove), { type: 'i128' })],
+        ['approvers', xdr.ScVal.scvVec(approvers.map((approver) => new Address(approver).toScVal()))],
+        ['approval_threshold', nativeToScVal(approvalThreshold, { type: 'u32' })],
+        ['allowlist_only', nativeToScVal(allowlistOnly, { type: 'bool' })],
+      ]),
+      xdr.ScVal.scvVec([]),
+    ))
+    .setTimeout(180).build();
+}
+
+/**
+ * Creates or replaces the connected account's spending policy. A first policy
+ * needs the new quorum to consent and a later change needs the current one;
+ * the wallet flow passes no co-signers, so a threshold above zero refuses
+ * at simulation with the contract's quorum error.
+ */
+export async function prepareSetPolicy({ address, dailyLimit, monthlyLimit, approvalAbove, approvers = [], approvalThreshold = 0, allowlistOnly = false }) {
+  validStellarAddress(address);
+  const account = await server.getAccount(address);
+  const transaction = buildSetPolicy(account, { address, dailyLimit, monthlyLimit, approvalAbove, approvers, approvalThreshold, allowlistOnly });
+  const simulation = await server.simulateTransaction(transaction);
+  if (rpc.Api.isSimulationError(simulation)) throw new Error(`Simulation refused: ${simulation.error}`);
+  if (rpc.Api.isSimulationRestore(simulation)) throw new Error('Restore archived ledger data before sending.');
+  if (!simulation.result) throw new Error('Simulation returned no execution result.');
+  for (const entry of simulation.result.auth ?? []) {
+    if (entry.credentials.type !== 'sorobanCredentialsSourceAccount') {
+      throw new Error('This account requires additional authorization. Multisig/smart-account signing is not enabled in the policy wallet flow.');
+    }
+  }
+  const ready = rpc.assembleTransaction(transaction, simulation).build();
+  return { xdr: ready.toXDR(), hash: transactionHex(ready), address, dailyLimit, monthlyLimit, approvalAbove, approvers, approvalThreshold, allowlistOnly, fee: ready.fee, expiresAt: Number(ready.timeBounds.maxTime), route: 'set_policy', payments: TESTNET_KEYGATE_PAYMENTS };
 }
 
 export async function signPrepared(prepared, kit) {
