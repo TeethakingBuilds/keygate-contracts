@@ -254,6 +254,28 @@ test('route and policy setup build their payments invocations', () => {
   assert.equal(struct.allowlist_only, false);
   assert.deepEqual(policyArgs[2], []);
 });
+test('struct maps are key-sorted, or the host refuses the simulation', () => {
+  // The Soroban host rejects struct maps whose keys are not sorted with
+  // HostError InvalidInput. set_policy in Rust field order used to fail
+  // exactly that way on testnet; the bridge intent had the same fault.
+  const policy = buildSetPolicy(new Account(payer, '1'), { address: payer, dailyLimit: '10', monthlyLimit: '100', approvalAbove: '10', approvers: [], approvalThreshold: 0, allowlistOnly: false });
+  const policyStruct = policy.operations[0].func.invokeContract.args.map(scValToNative)[1];
+  assert.deepEqual(Object.keys(policyStruct), [...Object.keys(policyStruct)].sort());
+  const reference = new Uint8Array(32).fill(9);
+  const bridge = buildBridge(new Account(payer, '1'), {
+    address: payer,
+    destinationDomain: 6,
+    mintRecipient: '0x79939000005EB3f80D6A4900247C5fb55073733E',
+    destinationCaller: '0x79939000005EB3f80D6A4900247C5fb55073733E',
+    amount: '1',
+    maxFee: '0.052472',
+    minFinalityThreshold: 2000,
+    reference,
+    deadline: Math.floor(Date.now() / 1000) + 3600,
+  });
+  const intent = bridge.operations[0].func.invokeContract.args.map(scValToNative)[1];
+  assert.deepEqual(Object.keys(intent), [...Object.keys(intent)].sort());
+});
 test('bridge receipts decode, including an absent receipt', () => {
   const reference = new Uint8Array(32).fill(9);
   const mintRecipient = evmAddressToBytes32('0x79939000005EB3f80D6A4900247C5fb55073733E');
