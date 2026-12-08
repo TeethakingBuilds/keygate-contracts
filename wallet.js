@@ -1,4 +1,4 @@
-import { Contract, StrKey, TransactionBuilder, Networks, BASE_FEE, Address, nativeToScVal, scValToNative, rpc, Keypair, xdr } from '@stellar/stellar-sdk';
+import { Account, Contract, StrKey, TransactionBuilder, Networks, BASE_FEE, Address, nativeToScVal, scValToNative, rpc, Keypair, xdr } from '@stellar/stellar-sdk';
 import { TESTNET_RPC, TESTNET_PASSPHRASE, TESTNET_USDC_SAC, TESTNET_USDC_ISSUER, TESTNET_KEYGATE_PAYMENTS, TESTNET_CCTP, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress } from './web-core.js';
 
 const server = new rpc.Server(TESTNET_RPC, { timeout: 15000 });
@@ -281,7 +281,13 @@ export function decodeAllowed(retval) {
 
 /** Simulates one read-only contract call and returns its return value. */
 async function simulateRead(account, contract, func, args) {
-  const probe = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: Networks.TESTNET })
+  // Building a transaction consumes a sequence number on its source
+  // account object (TransactionBuilder.build() increments it), so a read
+  // probe built from the caller's account would push the real
+  // transaction one sequence too high and the network would reject it
+  // with txBadSeq. Build the probe from a throwaway copy instead.
+  const probeAccount = new Account(account.accountId(), account.sequenceNumber());
+  const probe = new TransactionBuilder(probeAccount, { fee: BASE_FEE, networkPassphrase: Networks.TESTNET })
     .addOperation(new Contract(contract).call(func, ...args))
     .setTimeout(60).build();
   const simulation = await server.simulateTransaction(probe);

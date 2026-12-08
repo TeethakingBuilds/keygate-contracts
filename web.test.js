@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { Account, Address, Asset, Keypair, nativeToScVal, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { Account, Address, Asset, Contract, Keypair, nativeToScVal, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { buildApprove, buildBridge, buildDirect, buildPolicy, buildSetBridgeRoute, buildSetPolicy, connect, decodeAllowed, decodeBridgeReceipt, decodeRemaining, decodeSpendingPolicy, decodeSubmissionError, destinationToBytes32, disconnect, evmAddressToBytes32, newPaymentReference, restore, signPrepared, supportedWalletIds, transactionHex, validStellarAddress, verifySigned } from './wallet.js';
 import { TESTNET_CCTP, TESTNET_USDC_ISSUER, TESTNET_USDC_SAC, TESTNET_KEYGATE_PAYMENTS, TESTNET_PASSPHRASE, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList, parseIrisFeeQuote, encodeReceiveMessage, destinationChain, decodeUsdcBalance, cctpMessageParties, encodeUsdcBalanceOf, hexToBytes, bytesToHex } from './web-core.js';
 
@@ -303,6 +303,26 @@ test('rejected submissions decode to their ledger result code', () => {
   assert.equal(decodeSubmissionError({ errorResult: badSeqInstance }), 'txBadSeq');
   assert.equal(decodeSubmissionError({}), 'no error result');
   assert.equal(decodeSubmissionError({ errorResult: 'not-xdr' }), 'unreadable error result');
+});
+test('read probes must not consume a sequence number from the caller account', () => {
+  // Regression: TransactionBuilder.build() increments the source
+  // account's sequence. The route prepare reads the policy before
+  // building, so a probe built from the caller's account pushed the
+  // real route transaction one sequence too high and the network
+  // rejected every attempt with txBadSeq, while the policy prepare
+  // (no reads first) worked fine.
+  const account = new Account(Keypair.random().publicKey(), '100');
+  const buildProbe = (source) => new TransactionBuilder(source, { fee: '100', networkPassphrase: TESTNET_PASSPHRASE })
+    .addOperation(new Contract(TESTNET_KEYGATE_PAYMENTS).call('get_policy', new Address(source.accountId()).toScVal()))
+    .setTimeout(30).build();
+  buildProbe(account);
+  assert.equal(account.sequenceNumber(), '101');
+  const clone = new Account(account.accountId(), account.sequenceNumber());
+  buildProbe(clone);
+  assert.equal(account.sequenceNumber(), '101');
+  assert.equal(clone.sequenceNumber(), '102');
+  const real = buildSetBridgeRoute(account, { address: account.accountId(), destinationDomain: 6, enabled: true });
+  assert.equal(real.sequence.toString(), '102');
 });
 test('bridge receipts decode, including an absent receipt', () => {
   const reference = new Uint8Array(32).fill(9);
