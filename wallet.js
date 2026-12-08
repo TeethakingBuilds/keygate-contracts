@@ -368,10 +368,16 @@ export function destinationToBytes32(destinationDomain, value) {
   throw new Error('Unsupported bridge domain: use 0 (Ethereum), 5 (Solana) or 6 (Base).');
 }
 
-/** A Soroban struct as a symbol-keyed map, in the Rust field order. */
+/**
+ * A Soroban struct as a symbol-keyed map. The host refuses maps whose keys
+ * are not sorted, so entries are sorted by key first — the Rust field order
+ * alone fails simulation with HostError InvalidInput.
+ */
 function structScVal(entries) {
   return xdr.ScVal.scvMap(
-    entries.map(([key, value]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(key), val: value })),
+    [...entries]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, value]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(key), val: value })),
   );
 }
 
