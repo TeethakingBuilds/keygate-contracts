@@ -652,17 +652,24 @@ export const TX_RESULT_CODES = {
 };
 
 /**
- * The result code behind a rejected Soroban RPC submission, from the
- * base64 TransactionResult the RPC returns. The demo used to throw the
- * code away and show only a generic message, which made repeated
- * rejections (like the bridge-route ones) impossible to diagnose.
+ * The result code behind a rejected Soroban RPC submission. The RPC
+ * returns `errorResult` in two shapes depending on the SDK: an already
+ * parsed JSON object (`{ result: 'tx_bad_seq', ... }`) in SDK 17, or a
+ * base64 TransactionResult XDR in older shapes. Both are decoded here;
+ * the first version of this helper only handled the XDR shape and
+ * reported every rejection as 'unreadable error result'.
  */
 export function decodeSubmissionError(response) {
   try {
-    if (!response?.errorResult) return 'no error result';
-    const decoded = xdr.TransactionResult.fromXDR(response.errorResult, 'base64');
-    const code = decoded.result.toXdrObject().code;
-    return TX_RESULT_CODES[String(code)] ?? `txCode(${code})`;
+    const result = response?.errorResult;
+    if (!result) return 'no error result';
+    if (typeof result === 'object' && typeof result.result === 'string') return result.result;
+    if (typeof result === 'string') {
+      const decoded = xdr.TransactionResult.fromXDR(result, 'base64');
+      const code = decoded.result.toXdrObject().code;
+      return TX_RESULT_CODES[String(code)] ?? `txCode(${code})`;
+    }
+    return 'unreadable error result';
   } catch {
     return 'unreadable error result';
   }

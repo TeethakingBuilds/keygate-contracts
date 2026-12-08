@@ -291,6 +291,8 @@ test('rejected submissions decode to their ledger result code', () => {
     ext: xdr.TransactionResultExt.v0(),
   }).toXDR('base64');
   assert.equal(decodeSubmissionError({ errorResult: failed }), 'txFailed');
+  // SDK 17 returns errorResult already parsed as a JSON object.
+  assert.equal(decodeSubmissionError({ errorResult: { fee_charged: '0', result: 'tx_bad_seq', ext: 'v0' } }), 'tx_bad_seq');
   assert.equal(decodeSubmissionError({}), 'no error result');
   assert.equal(decodeSubmissionError({ errorResult: 'not-xdr' }), 'unreadable error result');
 });
