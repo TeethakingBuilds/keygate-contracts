@@ -1,4 +1,4 @@
-import { TESTNET_PASSPHRASE, IRIS_SANDBOX, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList } from './web-core.js';
+import { TESTNET_PASSPHRASE, IRIS_SANDBOX, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList, parseIrisFeeQuote, destinationChain, encodeReceiveMessage, encodeUsdcBalanceOf, decodeUsdcBalance, cctpMessageParties } from './web-core.js';
 
 const $ = (id) => document.getElementById(id);
 const menuToggle = document.querySelector('.menu-toggle');
@@ -19,6 +19,8 @@ let signing = false;
 let connecting = false;
 let preparing = false;
 let currentProof = null;
+let currentClaim = null;
+let claimVersion = 0;
 let connectionVersion = 0;
 let references = [];
 let intentVersion = 0;
@@ -59,9 +61,15 @@ recipientInput?.addEventListener('input', invalidateIntent);
 $('bridge-hash')?.addEventListener('input', () => {
   proofVersion++;
   currentProof = null;
+  currentClaim = null;
+  claimVersion++;
   setDisabled('download-attestation', true);
+  setDisabled('claim-destination', true);
   setHidden('attestation-details', true);
+  setHidden('claim-explorer', true);
   setText('attestation-status', 'Hash changed. Query Circle again; no status is assumed.');
+  setText('claim-status', 'No attested message selected. Query Circle first.');
+  setText('claim-balance', '');
 });
 
 menuToggle?.addEventListener('click', () => {
@@ -149,6 +157,14 @@ $('download-attestation')?.addEventListener('click', () => {
   link.click();
   URL.revokeObjectURL(url);
 });
+$('claim-destination')?.addEventListener('click', () => { void claimDestination(); });
+$('setup-policy')?.addEventListener('click', () => { void handleSetupAction('policy'); });
+$('setup-route')?.addEventListener('click', () => { void handleSetupAction('route'); });
+$('setup-approve')?.addEventListener('click', () => { void handleSetupAction('approve'); });
+for (const id of ['setup-daily-limit', 'setup-monthly-limit', 'setup-approval-above', 'setup-domain', 'setup-route-enabled', 'setup-approve-amount']) {
+  $(id)?.addEventListener('input', invalidateIntent);
+  $(id)?.addEventListener('change', invalidateIntent);
+}
 $('review-accept')?.addEventListener('change', () => { setDisabled('review-sign', !$('review-accept').checked || signing); });
 $('review-cancel')?.addEventListener('click', () => { if (!signing) dialog?.close(); });
 dialog?.addEventListener('cancel', (event) => { if (signing) event.preventDefault(); });
@@ -204,7 +220,7 @@ async function connectWallet({ restore = false } = {}) {
       setMessage('Connected to Testnet. Reading native USDC from the official asset contract…');
       await refreshBalance(version);
     }
-    if (version === connectionVersion) setMessage(restore ? 'Wallet access restored on Testnet. No transaction has been signed or submitted.' : transferAction ? 'Wallet connected. Choose a route and review before signing. CCTP execution still needs a verified deployment.' : 'Wallet connected to Stellar Testnet. No transaction has been signed or submitted.', 'success');
+    if (version === connectionVersion) setMessage(restore ? 'Wallet access restored on Testnet. No transaction has been signed or submitted.' : transferAction ? 'Wallet connected. Choose a route and review before signing. CCTP burns are ready once the route is enabled and the messenger approved — see the bridge setup panel.' : 'Wallet connected to Stellar Testnet. No transaction has been signed or submitted.', 'success');
   } catch (error) {
     if (version !== connectionVersion) return;
     wallet = null;
@@ -272,7 +288,7 @@ function updateTransferCopy() {
   setText('execution-note', directSac ? 'Direct SAC · Testnet only' : 'Policy enforced · Testnet v0.1.0');
   setText('fee-label', bridge ? 'Circle Standard fee' : 'Network fee (XLM)');
   setText('fee-value', bridge ? 'Refresh live Circle quote' : 'Available after simulation');
-  transferAction.textContent = !wallet ? 'Connect wallet to continue' : !isTestnet() ? 'Switch to Testnet' : directSac ? 'Simulate & review Testnet payment' : 'Simulate & review policy-routed payment';
+  transferAction.textContent = !wallet ? 'Connect wallet to continue' : !isTestnet() ? 'Switch to Testnet' : bridge ? 'Simulate & review CCTP burn' : directSac ? 'Simulate & review Testnet payment' : 'Simulate & review policy-routed payment';
   invalidateIntent();
 }
 
@@ -288,7 +304,22 @@ async function handleTransferAction() {
     if (transferMode === 'bridge') {
       if (destination.name === 'Solana') decodeSolanaAddress(recipientInput.value.trim());
       else validateEvmAddress(recipientInput.value.trim());
-      setMessage('Recipient and precision validated locally. CCTP burns are disabled: Keygate deployment and destination claim adapters must be verified first.');
+      const api = await sdk();
+      const current = await api.restore();
+      if (version !== intentVersion) { setMessage('Transfer inputs changed. Prepare the current transfer again.'); return; }
+      if (current.address !== wallet.address || current.passphrase !== TESTNET_PASSPHRASE) throw new Error('Wallet or network changed. Reconnect and prepare again.');
+      transferAction.disabled = true;
+      setMessage('Fetching the live Circle fee quote, then simulating the exact guarded burn. No transaction has been signed or submitted.');
+      const quote = await fetchCircleQuote(Number(destination.domain));
+      if (version !== intentVersion) { setMessage('Transfer inputs changed. The old quote was discarded; prepare again.'); return; }
+      const input = { address: wallet.address, destinationDomain: Number(destination.domain), mintRecipient: recipientInput.value.trim(), destinationCaller: recipientInput.value.trim(), amount: amountInput.value, maxFee: quote.maxFee, minFinalityThreshold: 2000 };
+      const result = await api.prepareBridge(input);
+      if (version !== intentVersion) { setMessage('Transfer inputs changed. The old simulation was discarded; prepare again.'); return; }
+      if (!wallet || wallet.address !== input.address || !isTestnet()) throw new Error('Wallet changed during preparation.');
+      prepared = result;
+      setText('fee-value', `Max fee ${quote.maxFee} USDC · min ${quote.minimumFee} USDC`);
+      showReview(result, quote);
+      setMessage('Simulation accepted. Review the destination, amount, and maximum fee before signing in your wallet.');
       return;
     }
     const api = await sdk();
@@ -312,18 +343,91 @@ async function handleTransferAction() {
   } finally { preparing = false; transferAction.disabled = connecting || signing; }
 }
 
-function showReview(result) {
+function reviewCopy(result) {
+  const expires = new Date(result.expiresAt * 1000).toISOString();
+  switch (result.route) {
+    case 'bridge':
+      return {
+        rows: [
+          ['Network', 'Stellar Testnet'], ['Path', 'Guarded CCTP burn · enforced on-chain'], ['From', result.address],
+          ['Destination', `${result.destinationDomain === 0 ? 'Ethereum' : result.destinationDomain === 5 ? 'Solana' : 'Base'} · domain ${result.destinationDomain}`],
+          ['Mint recipient', result.mintRecipient], ['Destination caller', result.destinationCaller],
+          ['Amount', `${result.amount} native USDC`], ['Maximum Circle fee', `${result.maxFee} USDC`],
+          ['Finality', `Standard · ${result.minFinalityThreshold}`], ['Payments contract', result.payments], ['CCTP messenger', result.messenger],
+          ['Reference', result.reference], ['Deadline', new Date(result.deadline * 1000).toISOString()], ['Expires', expires],
+        ],
+        warning: 'CCTP burn: native USDC is burned on Stellar and minted on the destination by Circle. A ledger-confirmed burn cannot be reversed.',
+        label: 'I checked the destination, amount, max fee, asset, and network fee.',
+      };
+    case 'set_policy':
+      return {
+        rows: [
+          ['Network', 'Stellar Testnet'], ['Path', 'Set spending policy'], ['Account', result.address],
+          ['Daily limit', `${result.dailyLimit} USDC`], ['Monthly limit', `${result.monthlyLimit} USDC`], ['Approval above', `${result.approvalAbove} USDC`],
+          ['Approvers', result.approvers.length === 0 ? 'none' : result.approvers.join(', ')], ['Approval threshold', String(result.approvalThreshold)],
+          ['Allowlist only', result.allowlistOnly ? 'Yes' : 'No'], ['Payments contract', result.payments], ['Expires', expires],
+        ],
+        warning: 'This replaces the account spending policy on the Keygate payments contract. Testnet only.',
+        label: 'I checked the account, amounts, and contract being called.',
+      };
+    case 'set_bridge_route':
+      return {
+        rows: [
+          ['Network', 'Stellar Testnet'], ['Path', 'Enable bridge route'], ['Account', result.address],
+          ['Destination', `${result.destinationDomain === 0 ? 'Ethereum' : result.destinationDomain === 5 ? 'Solana' : 'Base'} · domain ${result.destinationDomain}`],
+          ['Route enabled', result.enabled ? 'Yes' : 'No'], ['Payments contract', result.payments], ['Expires', expires],
+        ],
+        warning: 'This enables or disables one CCTP destination route for your account. Testnet only.',
+        label: 'I checked the account, destination, and contract being called.',
+      };
+    case 'approve':
+      return {
+        rows: [
+          ['Network', 'Stellar Testnet'], ['Path', 'Approve CCTP messenger'], ['Account', result.address],
+          ['Amount', `${result.amount} native USDC`], ['Spender', result.spender], ['USDC SAC', result.token],
+          ['Approval lasts', `~6 days · until ledger ${result.expirationLedger}`], ['Expires', expires],
+        ],
+        warning: 'This lets Circle’s messenger spend up to this amount of your USDC for burns. It moves no USDC by itself. Testnet only.',
+        label: 'I checked the account, amount, spender, and contract being called.',
+      };
+    case 'policy':
+      return {
+        rows: [
+          ['Network', 'Stellar Testnet'], ['Path', 'Keygate policy · enforced on-chain'], ['From', result.address], ['To', result.recipient],
+          ['Amount', `${result.amount} native USDC`], ['Maximum network fee', `${formatUnits(result.fee)} XLM`], ['Payments contract', result.payments],
+          ['Reference', result.reference], ['Deadline', new Date(result.deadline * 1000).toISOString()], ['Expires', expires],
+        ],
+        warning: 'Keygate policy payment: the contract enforces limits, allowlist, and approvals in the same call as the transfer. Testnet only.',
+        label: 'I checked the recipient, amount, asset, network fee, and policy path.',
+      };
+    default:
+      return {
+        rows: [
+          ['Network', 'Stellar Testnet'], ['Path', 'Official USDC SAC · NO Keygate policy'], ['From', result.address], ['To', result.recipient],
+          ['Amount', `${result.amount} native USDC`], ['Maximum network fee', `${formatUnits(result.fee)} XLM`], ['USDC SAC', result.token],
+          ['USDC issuer', result.issuer], ['Expires', expires],
+        ],
+        warning: 'Direct SAC transfer: Keygate policy limits, allowlists, and quorum are NOT enforced. Testnet only. Never send real funds during development.',
+        label: 'I checked the recipient, amount, asset, network fee, and unguarded payment path.',
+      };
+  }
+}
+
+function showReview(result, quote) {
   if (!dialog || !reviewSign || !$('review-details') || !$('review-status') || !$('review-accept')) return;
-  const policyRows = result.route === 'policy';
-  const rows = policyRows
-    ? [ ['Network', 'Stellar Testnet'], ['Path', 'Keygate policy · enforced on-chain'], ['From', result.address], ['To', result.recipient], ['Amount', `${result.amount} native USDC`], ['Maximum network fee', `${formatUnits(result.fee)} XLM`], ['Payments contract', result.payments], ['Reference', result.reference], ['Deadline', new Date(result.deadline * 1000).toISOString()], ['Expires', new Date(result.expiresAt * 1000).toISOString()] ]
-    : [ ['Network', 'Stellar Testnet'], ['Path', 'Official USDC SAC · NO Keygate policy'], ['From', result.address], ['To', result.recipient], ['Amount', `${result.amount} native USDC`], ['Maximum network fee', `${formatUnits(result.fee)} XLM`], ['USDC SAC', result.token], ['USDC issuer', result.issuer], ['Expires', new Date(result.expiresAt * 1000).toISOString()] ];
+  const copy = reviewCopy(result);
+  if (quote && result.route === 'bridge') {
+    const feeRow = copy.rows.find(([label]) => label === 'Maximum Circle fee');
+    if (feeRow) feeRow[1] = `${quote.maxFee} USDC · min ${quote.minimumFee} USDC · forward high ${quote.forwardFeeHigh} USDC`;
+  }
   $('review-details').replaceChildren();
-  for (const [label, value] of rows) {
+  for (const [label, value] of copy.rows) {
     const term = document.createElement('dt'); term.textContent = label;
     const definition = document.createElement('dd'); definition.textContent = value;
     $('review-details').append(term, definition);
   }
+  setText('review-warning', copy.warning);
+  setText('review-accept-text', copy.label);
   $('review-status').textContent = 'Nothing has been submitted.';
   $('review-accept').checked = false;
   reviewSign.disabled = true;
@@ -369,6 +473,11 @@ async function signPayment() {
       setProgress('confirm', true);
       $('review-status').textContent = `Ledger ${outcome.ledger} confirmed the transaction.`;
       setMessage(`Testnet transaction confirmed in ledger ${outcome.ledger}.`, 'success');
+      if (snapshot.route === 'bridge') {
+        try { localStorage.setItem('keygate:testnet:last-burn', snapshot.hash); } catch { setMessage('Browser storage unavailable. Copy the burn hash before leaving.'); }
+        $('review-status').textContent = `Ledger ${outcome.ledger} confirmed the burn (${snapshot.hash}). Circle attestation usually takes 5+ minutes — open Recovery with this hash to claim once attested.`;
+        setMessage(`Burn confirmed in ledger ${outcome.ledger}. Attestation pending — check Recovery in a few minutes.`, 'success');
+      }
       await refreshBalance();
     } else if (outcome.status === 'FAILED') {
       $('review-status').textContent = 'Ledger reports FAILED. Network fees may still have been charged.';
@@ -471,18 +580,53 @@ async function fetchJson(url) {
   if (!response.ok) throw new Error(`Provider returned ${response.status}. No fee or status is assumed.`);
   return response.json();
 }
+async function handleSetupAction(kind) {
+  if (connecting || signing || preparing || dialog?.open) return;
+  if (!wallet) { await connectWallet(); return; }
+  if (!isTestnet()) { setMessage('Switch your wallet to Testnet and refresh the connection.', 'error'); return; }
+  preparing = true;
+  const version = intentVersion;
+  try {
+    const api = await sdk();
+    const current = await api.restore();
+    if (version !== intentVersion) { setMessage('Setup inputs changed. Prepare the current setup again.'); return; }
+    if (current.address !== wallet.address || current.passphrase !== TESTNET_PASSPHRASE) throw new Error('Wallet or network changed. Reconnect and prepare again.');
+    setMessage('Simulating the exact setup call. No transaction has been signed or submitted.');
+    let result;
+    if (kind === 'policy') {
+      result = await api.prepareSetPolicy({ address: wallet.address, dailyLimit: $('setup-daily-limit').value, monthlyLimit: $('setup-monthly-limit').value, approvalAbove: $('setup-approval-above').value, approvers: [], approvalThreshold: 0, allowlistOnly: false });
+    } else if (kind === 'route') {
+      result = await api.prepareSetBridgeRoute({ address: wallet.address, destinationDomain: Number($('setup-domain').value), enabled: $('setup-route-enabled').checked });
+    } else {
+      result = await api.prepareApprove({ address: wallet.address, amount: $('setup-approve-amount').value });
+    }
+    if (version !== intentVersion) { setMessage('Setup inputs changed. The old simulation was discarded; prepare again.'); return; }
+    if (!wallet || wallet.address !== result.address || !isTestnet()) throw new Error('Wallet changed during preparation.');
+    prepared = result;
+    showReview(result);
+    setText('setup-status', 'Simulation accepted. Review the exact transaction in the dialog before signing in your wallet.');
+    setMessage('Simulation accepted. Review the exact transaction before signing in your wallet.');
+  } catch (error) {
+    setText('setup-status', version === intentVersion ? describe(error) : 'Setup inputs changed. Prepare the current setup again.');
+    setMessage(version === intentVersion ? describe(error) : 'Setup inputs changed. Prepare the current setup again.', 'error');
+  } finally { preparing = false; }
+}
+
+async function fetchCircleQuote(destinationDomain) {
+  const rows = await fetchJson(`${IRIS_SANDBOX}/v2/burn/USDC/fees/27/${destinationDomain}?forward=true`);
+  return parseIrisFeeQuote(rows, destinationDomain);
+}
+
 async function loadCircleQuote() {
   if (!$('refresh-quote')) return;
   const domain = destination.domain;
   $('refresh-quote').disabled = true;
   setText('fee-value', 'Querying Circle…');
   try {
-    const rows = await fetchJson(`${IRIS_SANDBOX}/v2/burn/USDC/fees/27/${domain}?forward=true`);
-    const standard = Array.isArray(rows) ? rows.find((row) => row.finalityThreshold === 2000) : null;
-    if (!standard || !Number.isFinite(Number(standard.minimumFee)) || Number(standard.minimumFee) < 0) throw new Error('Circle returned no valid Standard-finality quote.');
+    const quote = await fetchCircleQuote(Number(domain));
     if (destination.domain !== domain || transferMode !== 'bridge') return;
-    setText('fee-value', `${standard.minimumFee} bps · quoted ${new Date().toLocaleTimeString()}`);
-    setMessage('Live Circle Standard fee received. This is not a signed max-fee commitment; forwarding and recipient setup may cost extra. Burn execution is not enabled.');
+    setText('fee-value', `Min ${quote.minimumFee} USDC · forward high ${quote.forwardFeeHigh} USDC · max fee ${quote.maxFee} USDC · quoted ${new Date().toLocaleTimeString()}`);
+    setMessage('Live Circle Standard fee received. The burn signs the forward high as its max fee cap; the minimum fee is the route charge. This is not a signed commitment.');
   } catch (error) {
     if (destination.domain === domain && transferMode === 'bridge') { setText('fee-value', 'Quote unavailable'); setMessage(describe(error), 'error'); }
   } finally { $('refresh-quote').disabled = false; }
@@ -510,12 +654,75 @@ async function loadAttestation() {
     if (states.some((state) => state.attested)) {
       currentProof = { provider: IRIS_SANDBOX, sourceDomain: 27, sourceTransaction: hash, messages: response.messages };
       $('download-attestation').disabled = false;
+      const attested = response.messages.find((message) => circleState(message).attested);
+      const claimDomain = Number(attested?.destinationDomain);
+      if (attested && [0, 6].includes(claimDomain) && typeof attested.message === 'string' && typeof attested.attestation === 'string') {
+        currentClaim = { destinationDomain: claimDomain, message: attested.message, attestation: attested.attestation };
+        setDisabled('claim-destination', false);
+        setText('claim-status', `Attestation ready for domain ${claimDomain}. The claim must come from the destination caller the burn named — check your EVM wallet account before submitting.`);
+      } else if (attested && claimDomain === 5) {
+        setText('claim-status', 'Attestation ready for Solana (domain 5). Solana claims are preview-only in this demo — submit through the Solana program.');
+      } else {
+        setText('claim-status', 'Attestation ready, but the destination domain was not reported. Query Circle again before claiming.');
+      }
     }
   } catch (error) {
     if (version === proofVersion) $('attestation-status').textContent = `${hash ? `Source ${hash} · ` : ''}${describe(error)} Transfer status unknown. Query the source ledger before retrying any transfer.`;
   } finally { $('check-attestation').disabled = false; }
 }
 
+async function claimDestination() {
+  const button = $('claim-destination');
+  if (!button || !currentClaim || button.disabled) return;
+  const version = ++claimVersion;
+  button.disabled = true;
+  setText('claim-status', 'Checking the destination wallet…');
+  try {
+    const chain = destinationChain(currentClaim.destinationDomain);
+    const provider = window.ethereum;
+    if (!provider?.request) throw new Error('No injected EVM wallet detected. Open this page in a browser with MetaMask to claim.');
+    const chainId = await provider.request({ method: 'eth_chainId' });
+    if (typeof chainId !== 'string' || chainId.toLowerCase() !== chain.chainIdHex) throw new Error(`Select ${chain.name} in your EVM wallet first.`);
+    const accounts = await provider.request({ method: 'eth_requestAccounts' });
+    const from = accounts?.[0];
+    validateEvmAddress(from);
+    const parties = cctpMessageParties(currentClaim.message);
+    if (parties.destinationCaller !== '0x0000000000000000000000000000000000000000' && parties.destinationCaller.toLowerCase() !== from.toLowerCase()) {
+      throw new Error(`This burn only allows ${parties.destinationCaller} to claim. Switch your EVM wallet to that account first — any other account reverts.`);
+    }
+    setText('claim-status', `Submitting the claim from ${from}. Approve only this transaction in your wallet.`);
+    const data = encodeReceiveMessage(currentClaim.message, currentClaim.attestation);
+    const txHash = await provider.request({ method: 'eth_sendTransaction', params: [{ from, to: chain.transmitter, data, value: '0x0' }] });
+    if (typeof txHash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(txHash)) throw new Error('The wallet returned an unexpected claim transaction hash.');
+    setText('claim-status', `Claim submitted: ${txHash}. Waiting for destination confirmation — submitted is not settled.`);
+    const explorer = $('claim-explorer');
+    if (explorer) { explorer.href = `${chain.explorer}/tx/${txHash}`; explorer.hidden = false; explorer.textContent = `View claim on ${chain.explorerName}`; }
+    let receipt = null;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (version !== claimVersion) return;
+      receipt = await provider.request({ method: 'eth_getTransactionReceipt', params: [txHash] });
+      if (receipt) break;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    if (!receipt) { setText('claim-status', `Claim ${txHash} not confirmed yet. Verify on the explorer before retrying; do not resend blindly.`); return; }
+    if (receipt.status !== '0x1') { setText('claim-status', `Destination reports the claim transaction failed (${txHash}). No USDC was minted by this attempt.`); return; }
+    setText('claim-status', `Destination confirmed the claim (${txHash}). Checking the minted USDC balance…`);
+    const balance = await provider.request({ method: 'eth_call', params: [{ from, to: chain.usdc, data: encodeUsdcBalanceOf(parties.mintRecipient) }, 'latest'] });
+    setText('claim-balance', `${formatUnits(decodeUsdcBalance(balance), 6)} USDC on ${chain.name} for ${parties.mintRecipient}.`);
+    setText('claim-status', `Claim confirmed on ${chain.name}. The balance above is the on-chain USDC balance for the mint recipient.`);
+  } catch (error) {
+    if (version === claimVersion) setText('claim-status', describe(error));
+  } finally {
+    if (version === claimVersion) button.disabled = !currentClaim;
+  }
+}
+
 renderReferences();
 renderWallet();
+if ($('bridge-hash')) {
+  try {
+    const lastBurn = localStorage.getItem('keygate:testnet:last-burn');
+    if (lastBurn && !$('bridge-hash').value) $('bridge-hash').value = lastBurn;
+  } catch { /* Storage restrictions must not manufacture a burn hash. */ }
+}
 if (hasGrantedAccess()) void connectWallet({ restore: true });

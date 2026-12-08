@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Account, Address, Asset, Keypair, nativeToScVal, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { buildApprove, buildBridge, buildDirect, buildPolicy, buildSetBridgeRoute, buildSetPolicy, connect, decodeAllowed, decodeBridgeReceipt, decodeRemaining, decodeSpendingPolicy, destinationToBytes32, disconnect, evmAddressToBytes32, newPaymentReference, restore, signPrepared, supportedWalletIds, transactionHex, validStellarAddress, verifySigned } from './wallet.js';
-import { TESTNET_CCTP, TESTNET_USDC_ISSUER, TESTNET_USDC_SAC, TESTNET_KEYGATE_PAYMENTS, TESTNET_PASSPHRASE, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList } from './web-core.js';
+import { TESTNET_CCTP, TESTNET_USDC_ISSUER, TESTNET_USDC_SAC, TESTNET_KEYGATE_PAYMENTS, TESTNET_PASSPHRASE, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList, parseIrisFeeQuote, encodeReceiveMessage, destinationChain, decodeUsdcBalance, cctpMessageParties, encodeUsdcBalanceOf, hexToBytes, bytesToHex } from './web-core.js';
 
 const payer = Keypair.random().publicKey();
 const recipient = Keypair.random().publicKey();
@@ -434,4 +434,74 @@ test('the built wallet bundle has no bare global reference', { skip: !existsSync
   const bareGlobal = /(?<![\w$.])global(?![\w$])/g;
   const hits = [...bundle.matchAll(bareGlobal)].slice(0, 3).map((match) => bundle.slice(Math.max(0, match.index - 60), match.index + 80));
   assert.equal(hits.length, 0, `bare global in wallet.bundle.js: ${hits.join(' | ')}`);
+});
+
+test('Iris fee quote picks the Standard row and returns amounts, not basis points', () => {
+  const rows = [
+    { finalityThreshold: 1000, minimumFee: 0, forwardFee: { low: 52265, med: 52265, high: 52444 } },
+    { finalityThreshold: 2000, minimumFee: 0, forwardFee: { low: 52265, med: 52265, high: 52444 } },
+  ];
+  assert.deepEqual(parseIrisFeeQuote(rows, 6), { destinationDomain: 6, minimumFee: '0', forwardFeeHigh: '0.052444', maxFee: '0.052444' });
+  assert.throws(() => parseIrisFeeQuote(rows.slice(0, 1), 6));
+  assert.throws(() => parseIrisFeeQuote({ finalityThreshold: 2000 }, 6));
+  assert.throws(() => parseIrisFeeQuote([{ finalityThreshold: 2000, minimumFee: -1, forwardFee: { high: 1 } }], 6));
+  assert.throws(() => parseIrisFeeQuote([{ finalityThreshold: 2000, minimumFee: 0, forwardFee: {} }], 6));
+});
+test('destination chains are EVM only, with the right chain ids and USDC', () => {
+  const base = destinationChain(6);
+  assert.equal(base.name, 'Base Sepolia');
+  assert.equal(base.chainId, 84532);
+  assert.equal(base.chainIdHex, '0x14a34');
+  assert.equal(base.usdc, '0x036CbD53842c5426634e7929541eC2318f3dCF7e');
+  assert.equal(base.transmitter, '0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275');
+  assert.equal(base.explorer, 'https://sepolia.basescan.org');
+  const ethereum = destinationChain(0);
+  assert.equal(ethereum.name, 'Ethereum Sepolia');
+  assert.equal(ethereum.chainId, 11155111);
+  assert.equal(ethereum.chainIdHex, '0xaa36a7');
+  assert.equal(ethereum.usdc, '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238');
+  assert.throws(() => destinationChain(5));
+  assert.throws(() => destinationChain(27));
+});
+test('receiveMessage calldata matches the ABI encoding for (bytes, bytes)', () => {
+  const expected = '0x57ecfd28'
+    + '0000000000000000000000000000000000000000000000000000000000000040'
+    + '0000000000000000000000000000000000000000000000000000000000000080'
+    + '0000000000000000000000000000000000000000000000000000000000000002'
+    + 'aabb' + '00'.repeat(30)
+    + '0000000000000000000000000000000000000000000000000000000000000003'
+    + '112233' + '00'.repeat(29);
+  assert.equal(encodeReceiveMessage('0xaabb', '0x112233'), expected);
+  const longMessage = '0x' + 'ab'.repeat(376);
+  const longAttestation = '0x' + 'cd'.repeat(65);
+  const longCalldata = encodeReceiveMessage(longMessage, longAttestation);
+  assert.equal(longCalldata.length, 2 + (4 + 64 + 32 + 384 + 32 + 96) * 2);
+  assert.equal(longCalldata.slice(0, 10), '0x57ecfd28');
+  assert.throws(() => encodeReceiveMessage('0xaabb', '112233'));
+  assert.throws(() => encodeReceiveMessage('0xzz', '0x112233'));
+});
+test('CCTP message parties come from the documented V2 offsets', () => {
+  const bytes = new Uint8Array(376);
+  bytes.set(hexToBytes('0x79939000005EB3f80D6A4900247C5fb55073733E'), 120);
+  bytes.set(hexToBytes('0x1111111111111111111111111111111111111111'), 196);
+  bytes.set([0x0f, 0x42, 0x40], 245);
+  const parties = cctpMessageParties(bytesToHex(bytes));
+  assert.equal(parties.destinationCaller, '0x79939000005eb3f80d6a4900247c5fb55073733e');
+  assert.equal(parties.mintRecipient, '0x1111111111111111111111111111111111111111');
+  assert.equal(parties.amount, 1000000n);
+  assert.throws(() => cctpMessageParties('0x' + '00'.repeat(375)));
+});
+test('USDC balanceOf calldata and balance decoding round-trip', () => {
+  assert.equal(encodeUsdcBalanceOf('0x79939000005EB3f80D6A4900247C5fb55073733E'), `0x70a08231${'0'.repeat(24)}79939000005eb3f80d6a4900247c5fb55073733e`);
+  assert.equal(decodeUsdcBalance(`0x${'0'.repeat(58)}0f4240`), 1000000n);
+  assert.equal(decodeUsdcBalance(`0x${'0'.repeat(64)}`), 0n);
+  assert.throws(() => decodeUsdcBalance('0x1234'));
+  assert.throws(() => decodeUsdcBalance('1234'));
+  assert.throws(() => encodeUsdcBalanceOf('0x1234'));
+});
+test('hex helpers round-trip and reject malformed input', () => {
+  assert.equal(bytesToHex(hexToBytes('0x00ff10')), '0x00ff10');
+  assert.throws(() => hexToBytes('00ff'));
+  assert.throws(() => hexToBytes('0x0'));
+  assert.throws(() => hexToBytes('0xzz'));
 });
