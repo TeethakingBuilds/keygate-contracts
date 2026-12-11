@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Account, Address, Asset, Contract, Keypair, nativeToScVal, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
-import { buildApprove, buildBridge, buildDirect, buildPolicy, buildSetBridgeRoute, buildSetPolicy, connect, decodeAllowed, decodeBridgeReceipt, decodeRemaining, decodeSpendingPolicy, decodeSubmissionError, destinationToBytes32, disconnect, evmAddressToBytes32, newPaymentReference, restore, signPrepared, supportedWalletIds, transactionHex, validStellarAddress, verifySigned } from './wallet.js';
+import { assertRecipientAllowed, buildApprove, buildBridge, buildDirect, buildPolicy, buildSetBridgeRoute, buildSetPolicy, connect, decodeAllowed, decodeBridgeReceipt, decodeRemaining, decodeSpendingPolicy, decodeSubmissionError, destinationToBytes32, disconnect, evmAddressToBytes32, newPaymentReference, restore, signPrepared, supportedWalletIds, transactionHex, validStellarAddress, verifySigned } from './wallet.js';
 import { TESTNET_CCTP, TESTNET_USDC_ISSUER, TESTNET_USDC_SAC, TESTNET_KEYGATE_PAYMENTS, TESTNET_PASSPHRASE, parseAmount, formatUnits, validateEvmAddress, decodeSolanaAddress, circleState, transactionHash, referenceList, parseIrisFeeQuote, encodeReceiveMessage, destinationChain, decodeUsdcBalance, cctpMessageParties, cctpMessageHeader, encodeUsdcBalanceOf, hexToBytes, bytesToHex } from './web-core.js';
 
 const payer = Keypair.random().publicKey();
@@ -162,6 +162,16 @@ test('policy reads decode the contract shapes, including an absent policy', () =
   assert.equal(decodeAllowed(nativeToScVal(true, { type: 'bool' })), true);
   assert.equal(decodeAllowed(nativeToScVal(false, { type: 'bool' })), false);
   assert.throws(() => decodeSpendingPolicy(xdr.ScVal.scvMap([])), /missing field/);
+});
+test('policy payment only enforces the allowlist when the policy turns it on', () => {
+  const off = { allowlistOnly: false };
+  const on = { allowlistOnly: true };
+  // Allowlist off: an unlisted recipient proceeds to the limit checks.
+  assertRecipientAllowed(off, false);
+  assertRecipientAllowed(off, true);
+  // Allowlist on: a listed recipient proceeds, an unlisted one is refused.
+  assertRecipientAllowed(on, true);
+  assert.throws(() => assertRecipientAllowed(on, false), /does not allow this account to pay that recipient/);
 });
 test('EVM addresses left-pad to 32 bytes; other chains keep their own form', () => {
   const padded = evmAddressToBytes32('0x79939000005EB3f80D6A4900247C5fb55073733E');
