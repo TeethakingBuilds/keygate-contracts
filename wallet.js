@@ -324,6 +324,19 @@ export function buildPolicy(account, { address, recipient, amount, reference, de
     .setTimeout(180).build();
 }
 
+/**
+ * The payments contract only enforces the recipient allowlist when the
+ * policy's `allowlist_only` flag is set (`pay` refuses with
+ * `RecipientNotAllowed` only in that case). With the flag off, a recipient
+ * that was never explicitly allowed is still payable, so `is_allowed`
+ * returning false must not block the payment here — the demo used to refuse
+ * every unlisted recipient up front, which meant no policy payment could
+ * ever reach the daily/monthly limit checks.
+ */
+export function assertRecipientAllowed(policy, allowed) {
+  if (policy.allowlistOnly && !allowed) throw new Error('The policy does not allow this account to pay that recipient.');
+}
+
 export async function preparePolicy({ address, recipient, amount }) {
   validStellarAddress(address);
   validStellarAddress(recipient);
@@ -333,7 +346,7 @@ export async function preparePolicy({ address, recipient, amount }) {
   const policy = decodeSpendingPolicy(await simulateRead(account, TESTNET_KEYGATE_PAYMENTS, 'policy', [new Address(address).toScVal()]));
   if (policy === null) throw new Error('No spending policy is set for this account on the Keygate payments contract. Set one before sending through the policy path.');
   const allowed = decodeAllowed(await simulateRead(account, TESTNET_KEYGATE_PAYMENTS, 'is_allowed', [new Address(address).toScVal(), new Address(recipient).toScVal()]));
-  if (!allowed) throw new Error('The policy does not allow this account to pay that recipient.');
+  assertRecipientAllowed(policy, allowed);
   const remaining = decodeRemaining(await simulateRead(account, TESTNET_KEYGATE_PAYMENTS, 'remaining', [new Address(address).toScVal()]));
   if (units > remaining.daily) throw new Error(`Amount exceeds the daily headroom (${formatUnits(remaining.daily)} USDC left today).`);
   if (units > remaining.monthly) throw new Error(`Amount exceeds the monthly headroom (${formatUnits(remaining.monthly)} USDC left this month).`);
