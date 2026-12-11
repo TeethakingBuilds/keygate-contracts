@@ -83,6 +83,8 @@ Admin operations on keygate contracts should be routed through `keygate-multisig
 
 A classic `G…` account can always transfer USDC outside keygate. The policy governs calls routed through this contract; complete account-level enforcement requires a smart-contract account that delegates authorization to it.
 
+The same policy governs the bridge. `bridge()` burns USDC through CCTP only when the account's rules allow it — limits, route allowlist and approval threshold are checked in the same call as the burn, and the burn consumes the same headroom a payment would — and the destination claim is restricted to the named caller. The loop is proven end to end on testnet: 1 USDC burned on Stellar under a 10/day policy on 2026-12-08, Circle attestation completed, and 1 USDC minted on Base Sepolia on 2026-12-10, verified on-chain. See [TESTNET.md](./TESTNET.md#11-the-guarded-cctp-bridge) for the addresses, the proof, and how to reproduce it, and the [demo](https://deploy-preview-36--keygate-stellar.netlify.app) to run it (the deploy preview runs the latest merged code; production at keygate-stellar.netlify.app updates on 2026-12-30 when Netlify credits reset).
+
 ## Testnet payment interface
 
 The web interface has dedicated Home (`index.html`), Send (`send.html`), Receive/activity (`receive.html`), Recovery (`recovery.html`), and Developers (`developers.html`) pages. It uses the locally bundled Stellar Wallets Kit, shared navigation, native page transitions, keyboard-operable route controls, and reduced-motion-aware animations. Node 22.12+ and Corepack are required for the frontend build; the local serving command uses Python:
@@ -102,9 +104,9 @@ Open `http://127.0.0.1:4173/index.html` in a normal browser with a supported wal
 - An explicit review and checkbox precede wallet signing. The returned XDR must match the reviewed transaction and contain a valid payer signature. Transactions expire after three minutes; signing does not guarantee ledger success.
 - Activity stores account/hash references only. Status is queried from Stellar RPC; missing transactions, transport failures, and timeouts remain unknown, not failed or settled. Do not resend blindly.
 - Ethereum, Solana, and Base destination selection includes address validation and optional injected-wallet recipient autofill. Circle Standard fees and source-burn messages are queried from Iris Sandbox. Attestation availability and Circle-reported forwarding do not prove destination settlement.
-- **CCTP burn submission, destination claims, and Mainnet execution are not enabled.** Additional account authorization is rejected rather than bypassed.
+- **CCTP burn submission and destination claims run on testnet** through the guarded bridge path (see [TESTNET.md](./TESTNET.md#11-the-guarded-cctp-bridge)); **Mainnet execution is not enabled.** Additional account authorization is rejected rather than bypassed.
 
-Frontend unit tests cover amount precision, asset binding, address validation, transaction construction, signing integrity, and status semantics. Browser checks cover responsive controls and provider error states; a real wallet-signed end-to-end transfer has not yet been verified. There is no fabricated balance, transfer, or successful bridge state.
+Frontend unit tests cover amount precision, asset binding, address validation, transaction construction, signing integrity, and status semantics. Browser checks cover responsive controls and provider error states, and a real wallet-signed end-to-end bridge transfer was verified on testnet (burn 2026-12-08, claim 2026-12-10 — see [TESTNET.md](./TESTNET.md#11-the-guarded-cctp-bridge)). There is no fabricated balance, transfer, or bridge state.
 
 ## Status and scope
 
@@ -130,7 +132,7 @@ The five contracts are deployed on Stellar Testnet — see [TESTNET.md](./TESTNE
 
 ## Documentation
 
-- [TESTNET.md](./TESTNET.md) — deploying all five contracts to Stellar Testnet with the Stellar CLI
+- [TESTNET.md](./TESTNET.md) — deploying all five contracts to Stellar Testnet with the Stellar CLI, and reproducing the guarded CCTP bridge
 - [EVENTS.md](./EVENTS.md) — every contract event, its topics and payload order, and a worked indexer example
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — development setup, code style, how to add a crate
 - [SECURITY.md](./SECURITY.md) — vulnerability reporting and threat model
